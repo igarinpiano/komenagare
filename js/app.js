@@ -26,6 +26,7 @@ const settings = Object.assign(
     listVirtual:true, timeline:true, side:true, preview:true, layout:'std', tlHeight:TL_H, mVideo:M_VIDEO, sideWidth:SIDE_W,
     splitW:LAYOUTS.split.dw, splitH:LAYOUTS.split.dh, splitTlW:LAYOUTS.splitTl.dw, splitTlH:LAYOUTS.splitTl.dh,
     sidePane:'list', mobilePane:'timeline', tlSnap:true, tlFollow:true, tlLane:'m', tlLoop:false, presets:[], wheelMouse:'time', wheelPad:'auto', letterbox:'#000000', commentArea:'video', peerSmooth:true, peerCursors:true, tlSkim:true, theme:'dark',
+    tmWheelInvert:false, // タイムマシンの目盛りが入りきっているとき、ホイールで選ぶ向きを逆にする
     // アクセシビリティ（null はシステムの設定に合わせる。true / false は自分で選んだもの）
     a11y:{ noColor:null, contrast:null, reduceMotion:null } },
   (() => { try { return JSON.parse(localStorage.getItem('komenagare.settings') || '{}'); } catch { return {}; } })()
@@ -4573,6 +4574,8 @@ function tmTitle(i){
 function tmUI(){
   const btn = $('#tmBtn');
   btn.hidden = !(state.collab && collab.remote);
+  // 設定のタイムマシンの項目も、使えるときだけ出す
+  $('#setNavTm').hidden = $('#setSecTm').hidden = btn.hidden;
   btn.disabled = !collab.connected;
   btn.classList.toggle('on', tm.on);
   if (!tm.on) return;
@@ -5066,12 +5069,13 @@ $('#tmRestoreOk').onclick = tmRestore;
     else if (mouseY != null) point(mouseY, false);
   }, { passive: true });
   // ホイール: スクロールできるならスクロール（ブラウザに任せる）、入りきっていれば1つずつ動く
+  // （下へ回すと新しい方へ。settings.tmWheelInvert で逆にする。トラックパッドでは印が指と逆に動いて見えるため）
   let acc = 0;
   rail.addEventListener('wheel', (e) => {
     if (!tm.on) return;
     if (scrollable() && track.contains(e.target)) return;
     e.preventDefault();
-    acc += e.deltaY;
+    acc += settings.tmWheelInvert ? -e.deltaY : e.deltaY;
     if (Math.abs(acc) >= 40){ tmSelect(tm.idx + Math.sign(acc)); acc = 0; }
   }, { passive: false });
   rail.addEventListener('keydown', (e) => {
@@ -6331,6 +6335,8 @@ function settingsMark(sec){
 function settingsGo(sec, smooth){
   const el = setBody.querySelector(`.set-sec[data-sec="${sec}"]`);
   if (!el) return;
+  // 出していない項目（使えなくなったタイムマシンなど）は先頭へ
+  if (el.hidden) return settingsGo('look', smooth);
   settingsMark(sec);
   // 移っている間は、スクロールで印を付け替えない
   settingsLock = performance.now() + (smooth ? 800 : 150);
@@ -6347,7 +6353,7 @@ setBody.addEventListener('scroll', () => {
   let cur = null;
   // いちばん下まで来たら最後の項目（短くて上まで届かない）
   const end = setBody.scrollTop + setBody.clientHeight >= setBody.scrollHeight - 2;
-  for (const el of setBody.querySelectorAll('.set-sec')) if (end || el.offsetTop <= setBody.scrollTop + 48) cur = el.dataset.sec;
+  for (const el of setBody.querySelectorAll('.set-sec')) if (!el.hidden && (end || el.offsetTop <= setBody.scrollTop + 48)) cur = el.dataset.sec;
   if (cur && cur !== settingsSec) settingsMark(cur);
 }, { passive: true });
 $('#btnSettings').onclick = () => settingsOpen();
@@ -6359,6 +6365,8 @@ $('#setPeerCursors').checked = settings.peerCursors !== false;
 $('#setPeerCursors').onchange = (e) => { settings.peerCursors = e.target.checked; saveSettings(); presenceChanged(); };
 $('#setSkim').checked = settings.tlSkim !== false;
 $('#setSkim').onchange = (e) => { settings.tlSkim = e.target.checked; saveSettings(); };
+$('#setTmWheel').checked = settings.tmWheelInvert === true;
+$('#setTmWheel').onchange = (e) => { settings.tmWheelInvert = e.target.checked; saveSettings(); };
 // テーマとアクセシビリティ（lookApply）。canvas に描いているものは描き直す
 lookRedraw = () => { TL.dirty = true; TL.ovDirty = true; state.needsDraw = true; presence.dirty = true; drawDensity(); };
 $('#setTheme').value = settings.theme === 'xp' ? 'xp' : 'dark';
