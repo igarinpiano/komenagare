@@ -26,7 +26,7 @@ const settings = Object.assign(
     listVirtual:true, timeline:true, side:true, preview:true, layout:'std', tlHeight:TL_H, mVideo:M_VIDEO, sideWidth:SIDE_W,
     splitW:LAYOUTS.split.dw, splitH:LAYOUTS.split.dh, splitTlW:LAYOUTS.splitTl.dw, splitTlH:LAYOUTS.splitTl.dh,
     sidePane:'list', mobilePane:'timeline', tlSnap:true, tlFollow:true, tlLane:'m', tlLoop:false, presets:[], wheelMouse:'time', wheelPad:'auto', letterbox:'#000000', commentArea:'video', peerSmooth:true, peerCursors:true, tlSkim:true, theme:'dark',
-    tmWheelInvert:false, // タイムマシンの目盛りが入りきっているとき、ホイールで選ぶ向きを逆にする
+    tmWheel:'normal', // タイムマシンのホイールの向き。normal: そのまま、fit: 入りきっていて1つずつ選ぶときだけ反転、all: スクロールも反転
     // アクセシビリティ（null はシステムの設定に合わせる。true / false は自分で選んだもの）
     a11y:{ noColor:null, contrast:null, reduceMotion:null } },
   (() => { try { return JSON.parse(localStorage.getItem('komenagare.settings') || '{}'); } catch { return {}; } })()
@@ -5069,13 +5069,21 @@ $('#tmRestoreOk').onclick = tmRestore;
     else if (mouseY != null) point(mouseY, false);
   }, { passive: true });
   // ホイール: スクロールできるならスクロール（ブラウザに任せる）、入りきっていれば1つずつ動く
-  // （下へ回すと新しい方へ。settings.tmWheelInvert で逆にする。トラックパッドでは印が指と逆に動いて見えるため）
+  // （下へ回すと新しい方へ。settings.tmWheel で逆にできる。トラックパッドでは指と逆に動いて見えることがあるため。
+  //   fit: 1つずつ選ぶときだけ、all: スクロールも。スクロールを逆にするときは、ブラウザに任せずに自分で動かす）
   let acc = 0;
   rail.addEventListener('wheel', (e) => {
     if (!tm.on) return;
-    if (scrollable() && track.contains(e.target)) return;
+    const mode = settings.tmWheel;
+    if (scrollable() && track.contains(e.target)){
+      if (mode !== 'all') return;
+      e.preventDefault();
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? track.clientHeight : 1;
+      track.scrollTop -= e.deltaY * unit;
+      return;
+    }
     e.preventDefault();
-    acc += settings.tmWheelInvert ? -e.deltaY : e.deltaY;
+    acc += mode === 'fit' || mode === 'all' ? -e.deltaY : e.deltaY;
     if (Math.abs(acc) >= 40){ tmSelect(tm.idx + Math.sign(acc)); acc = 0; }
   }, { passive: false });
   rail.addEventListener('keydown', (e) => {
@@ -6365,8 +6373,9 @@ $('#setPeerCursors').checked = settings.peerCursors !== false;
 $('#setPeerCursors').onchange = (e) => { settings.peerCursors = e.target.checked; saveSettings(); presenceChanged(); };
 $('#setSkim').checked = settings.tlSkim !== false;
 $('#setSkim').onchange = (e) => { settings.tlSkim = e.target.checked; saveSettings(); };
-$('#setTmWheel').checked = settings.tmWheelInvert === true;
-$('#setTmWheel').onchange = (e) => { settings.tmWheelInvert = e.target.checked; saveSettings(); };
+if (!['normal', 'fit', 'all'].includes(settings.tmWheel)) settings.tmWheel = 'normal';
+$('#setTmWheel').value = settings.tmWheel;
+$('#setTmWheel').onchange = (e) => { settings.tmWheel = e.target.value; saveSettings(); };
 // テーマとアクセシビリティ（lookApply）。canvas に描いているものは描き直す
 lookRedraw = () => { TL.dirty = true; TL.ovDirty = true; state.needsDraw = true; presence.dirty = true; drawDensity(); };
 $('#setTheme').value = settings.theme === 'xp' ? 'xp' : 'dark';
