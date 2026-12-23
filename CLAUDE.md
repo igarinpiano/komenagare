@@ -45,7 +45,7 @@
 - `install.sh` — `curl … | sh` 用のインストーラー（Linux / macOS / Android / BSD など。OS と CPU から配布物を選ぶ。ターゲットを足したらここも合わせる）
 - `install.ps1` — `irm … | iex` 用のインストーラー（Windows。raw.githubusercontent.com から配る。UTF-8・BOM なしのまま保つ）
 - `.github/workflows/` — CI（Node と Rust のテスト）、リリース（`release.yml`）、全ターゲットのビルド（`build-matrix.yml`。ターゲットの一覧はここだけ）と、その確認（`build-check.yml`。依存やビルドの設定を変えた PR で走る）、GitHub Pages への公開（`pages.yml`。Web アプリに署名してから公開する）。アクションは SHA で固定する
-- `.github/minisign.py` — 署名の鍵を作る・署名する・確かめる（minisign と同じ形式。cryptography が必要）。秘密鍵は environment「signing」の secret `MINISIGN_SECRET_KEY` にだけ置き、その environment は承認（Required reviewers）が要る設定にする
+- `.github/minisign.py` — 署名の鍵を作る・署名する・確かめる（minisign と同じ形式。cryptography が必要。版とハッシュは `.github/requirements-sign.txt` に間接の依存まで固定する）。秘密鍵は environment「signing」の secret `MINISIGN_SECRET_KEY` にだけ置き、その environment は承認（Required reviewers）が要る設定にする
 - `Cross.toml` — cross のイメージを digest で固定する（調べ方は `.github/cross-digests.sh`）
 - `tests/fixtures/` — テストで使うファイル（中身のバイトをそのまま使うので `.gitattributes` で改行を変えさせない）。`tests/fixtures/sign/` はテスト専用の鍵で署名したもの（`make.sh` で作り直す。取り決めの版数を上げたら作り直す）
 - `.github/package.sh` — ビルドした実行ファイルを配布物（`komenagare-<target>.tar.gz` / `.zip` と `.sha256`）にまとめる。LICENSE・NOTICE・THIRD-PARTY-LICENSES.html・README.md も入れる
@@ -58,7 +58,7 @@
 - ビルド手順なしで動かす。スクリプトは ES modules ではなく classic `<script>` にする（`file://` で直接開いても動かすため）。読み込み順は `index.html` の通り。
 - `file://` ではワーカーが使えないので、書き出しはメインスレッドで行う（`fastExportInWorker()`）。
 - localStorage のキー（`komenagare.settings` など）は変えない（保存済みデータを引き継ぐため）。
-- コメントの追加・変更・削除は必ず `commitOps`（`js/app.js`）で変更セットとして行い、`state.comments` や各コメントを直接書き換えない（複数人編集で変更を送り合うため）。タイムラインのドラッグ中の一時的な見た目の変更だけは例外で、確定時に戻してから `commitOps` する。
+- コメントの追加・変更・削除は必ず `commitOps`（`js/app.js`）で変更セットとして行い、`state.comments` や各コメントを直接書き換えない（複数人編集で変更を送り合うため）。タイムラインのドラッグ中の一時的な見た目の変更だけは例外で、確定時に戻してから `commitOps` する（その間にホストから届いた変更は `tlDragPaused` の中で、いったん戻してから当てる。そのまま当てると衝突とみなされて、画面がホストとずれる）。
 - コメントの id は UUID v7。ファイル（JSON / CSV）に保存し、読み込み時に引き継ぐ。
 - ほかの参加者から届くもの（presence・共有された衝突・「ここ見て」）は、使う前に `cleanPresence` / `cleanConflict` / `cleanCall`（`js/app.js`）で型を確かめて取り出す。項目を足したらそこにも足す。
 - ブラウザの id（client）はホストが `client_key`（ブラウザだけが知る秘密。localStorage の `komenagare.clientKey`）のハッシュから作る。自分のものかは snapshot の `client` と比べて見分ける（client_key は配らない）。

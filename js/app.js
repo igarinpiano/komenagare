@@ -1596,8 +1596,18 @@ function expBitrate(W, H){
   return v === 'src' && expSrc.vbps > 0 ? roundMbps(expSrc.vbps) : v === 'auto' || v === 'src' || !v ? expRecommendBps(W, H, expFpsOf()) : +v * 1e6;
 }
 // 大きな動画向けに CLI（komenagare render）のコマンドを作る
+// 端末に貼るコマンドの1語。ファイルの名前に入った $(…) や ` がコマンドとして動かないように囲む。
+// Windows（PowerShell）では " の中の $ と ` も働くので、入っていれば ' で囲む（ふつうの名前は、cmd でも使える " で囲む）
+const SHELL_WIN = /^Win/i.test(navigator.platform || '');
+function shellArg(v, win = SHELL_WIN){
+  v = String(v);
+  if (v.startsWith('-')) v = './' + v; // オプションとして読まれないように
+  if (/^[\w.\/:-]+$/.test(v)) return v;
+  if (!win) return `'${v.replace(/'/g, `'\\''`)}'`;
+  return /["$`%\u201c-\u201e]/.test(v) ? `'${v.replace(/['\u2018-\u201b]/g, '$&$&')}'` : `"${v}"`;
+}
 function expCliCmd(o){
-  const q = (v) => /^[\w.\/:-]+$/.test(v) ? v : `"${String(v).replace(/(["\\$`])/g, '\\$1')}"`;
+  const q = shellArg;
   const parts = ['komenagare render', q(state.videoName || 'video.mp4')];
   if (!state.collab) parts.push('-c', q(state.fileName || defaultFileName('json')));
   parts.push('--height', o.H);
@@ -2749,6 +2759,29 @@ function tlDragRestore(d){
   for (const [c, o] of d.orig){ c.t = o.t; c.cmd = o.cmd; }
   state.comments.sort(cmpComments);
 }
+// ドラッグ中は、選んだコメントの時刻とコマンドを一時的に書き換えている。その間に届いたほかの人の変更をそのまま当てると、
+// 元の値と違うので衝突とみなされて反映されず、画面がホストとずれたままになる。いったん元に戻してから fn（届いたものを当てる）を
+// 行い、新しい値からドラッグを続ける（つかんでいるコメントが消えたら、ドラッグをやめる）
+function tlDragPaused(fn){
+  const d = TL.drag;
+  if (!d || !d.orig) return fn();
+  if (d.started) tlDragRestore(d);
+  try { return fn(); }
+  finally {
+    if (TL.drag === d){
+      const orig = new Map();
+      for (const c of d.orig.keys()){ const now = store.get(c.id); if (now) orig.set(now, { t: now.t, cmd: now.cmd }); }
+      d.orig = orig; d.c = store.get(d.c.id);
+      if (!d.c){ TL.drag = null; TL.snapT = null; relayout(); tlSelChanged(); }
+      else if (d.started){
+        const from = d.tStart; // つかんだ所の時刻はそのまま（スクロールしていてもずれないように）
+        tlDragBegin(d);
+        d.tStart = from;
+        if (d.lastX != null) tlDragUpdate(d.lastX);
+      }
+    }
+  }
+}
 function tlDragCommit(d){
   if (d.copy){ tlDragCommitCopy(d); return; }
   const changes = [];
@@ -3269,8 +3302,13 @@ const KNOWN_FLAGS = new Set(['invisible', 'full', 'ender', '_live']);
 const vimEl = $('#vim'), vimScreen = $('#vimScreen'), vimInput = $('#vimInput');
 const vim = { E: null, synced: -1, needsRender: false, lastPlayRender: 0, lineH: 0, ctrl: false, comp: 0, composing: false, touch: null, mouse: null, writing: false };
 
+// コマンドと本文の区切りの |（コマンドの中の | は \| と書く。そのまま書くと、:w で本文との区切りとして読まれて別のコメントになる）
+function vimBar(s, from = 0){
+  for (let i = from; i < s.length; i++){ if (s[i] === '\\') i++; else if (s[i] === '|') return i; }
+  return -1;
+}
 function commentToLine(c){
-  return `${fmtPrecise(c.t)} ${c.cmd ? c.cmd + ' ' : ''}| ${c.text.replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/\t/g, '\\t')}`;
+  return `${fmtPrecise(c.t)} ${c.cmd ? c.cmd.replace(/[\\|]/g, '\\$&') + ' ' : ''}| ${c.text.replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/\t/g, '\\t')}`;
 }
 function vimBufferText(){ return VIM_HEADER.concat(state.comments.map(commentToLine)).join('\n'); }
 function parseVimLine(ln){
@@ -3279,9 +3317,9 @@ function parseVimLine(ln){
   if (!m) return { error:T('行頭に時刻（例 01:23.45）が必要です') };
   const t = parseTime(m[1]);
   if (!VIM_TIME_RE.test(m[1]) || !isFinite(t)) return { error:T`時刻「${m[1]}」を解釈できません` };
-  const rest = m[2], bar = rest.indexOf('|');
+  const rest = m[2], bar = vimBar(rest);
   let cmd = '', text;
-  if (bar >= 0){ cmd = rest.slice(0, bar).trim(); text = rest.slice(bar + 1); if (text.startsWith(' ')) text = text.slice(1); }
+  if (bar >= 0){ cmd = rest.slice(0, bar).trim().replace(/\\([\\|])/g, '$1'); text = rest.slice(bar + 1); if (text.startsWith(' ')) text = text.slice(1); }
   else text = rest.trim();
   text = text.replace(/\\(.)/g, (x, ch) => ch === 'n' ? '\n' : ch === 't' ? '\t' : ch);
   if (!text.trim()) return { error:T('本文が空です') };
@@ -3454,7 +3492,7 @@ function vimLineHtml(li, ctx){
       const tok = /^[^\s|]+/.exec(s.slice(i));
       if (tok){ for (let k = i; k < i + tok[0].length; k++) cls[k] = 'k-err'; i += tok[0].length; }
     }
-    const bar = s.indexOf('|', i);
+    const bar = vimBar(s, i);
     if (bar >= 0){
       const re = /\S+/g, seg = s.slice(i, bar);
       let t;
@@ -4172,7 +4210,8 @@ function collabConnect(){
   ws.onmessage = (ev) => {
     // 何か届けば生きている
     collab.pingAt = 0; clearTimeout(collab.pongTimer);
-    let m; try { m = JSON.parse(ev.data); } catch { return; } collabHandle(m);
+    let m; try { m = JSON.parse(ev.data); } catch { return; }
+    if (m.type === 'change' || m.type === 'ack' || m.type === 'snapshot') tlDragPaused(() => collabHandle(m)); else collabHandle(m);
   };
   ws.onclose = () => collabClosed(ws);
 }
@@ -5247,23 +5286,32 @@ async function collabOpen(p){
   if (collab.project) collabClose();
   collab.project = { id: p.id, name: p.name };
   collab.workspace = p.id;
-  collab.owner = uuidv7(); ownerBeat();
+  const owner = collab.owner = uuidv7(); ownerBeat();
+  // 控えを読んでいる間に、ほかのプロジェクトに切り替えたか（続けると、このプロジェクトの送信待ちをそちらに送ってしまう）
+  const left = () => collab.owner !== owner;
   try { sessionStorage.setItem('komenagare.project', JSON.stringify(collab.project)); } catch {}
   collabSetQuery(q => q.set('p', p.id));
   document.title = T`${p.name} - コメナガレ`;
   $('#projectBtn').textContent = p.name;
   store.reset([]);
   try {
-    collab.db = await collabIdb();
+    const db = await collabIdb();
+    if (left()){ db.close(); return; }
+    collab.db = db;
     const [snap, outbox] = await Promise.all([collabTx('meta', 'readonly', s => s.get('snapshot')), collabTx('outbox', 'readonly', s => s.getAll())]);
+    if (left()) return;
     collab.outbox = (outbox || []).sort((a, b) => a.seq - b.seq);
     await collabResplitOutbox();
-    collab.conflicts = await loadConflicts();
+    if (left()) return;
+    const conflicts = await loadConflicts();
+    if (left()) return;
+    collab.conflicts = conflicts;
     conflictsChanged();
     // 前回の控えをすぐに表示する（ホストにつながる前やオフラインでも作業できるように）
     if (snap && snap.comments) store.reset(snap.comments);
     for (const e of collab.outbox) store.apply(e.change);
   } catch (e) {
+    if (left()) return;
     console.warn(T('IndexedDB を使えません'), e);
     toast(T('このブラウザに控えを保存できないため、オフラインの間の変更は失われることがあります'), { type:'error', timeout:8000 });
   }
@@ -5672,6 +5720,8 @@ function cleanCall(s){
 const cleanConflictFields = (v) => v && typeof v === 'object' && finiteOr(v.t) != null ? normFields(v.t, v.cmd, v.text) : null;
 function cleanConflict(r){
   if (!r || typeof r !== 'object' || typeof r.key !== 'string' || typeof r.id !== 'string' || !['add', 'update', 'delete'].includes(r.opType)) return null;
+  // ホストが受け付けない長さの id のコメントを作ると、その変更が送信待ちから出られなくなる
+  if (!r.id || r.id.length > 64) return null;
   const mine = cleanConflictFields(r.mine);
   if (r.opType !== 'delete' && !mine) return null;
   return {
@@ -6560,6 +6610,7 @@ function langApply(){
   if ($('#projectsDlg').open) projectsRender();
   if ($('#conflictDlg').open) conflictRender();
   if (tm.on) tmUI();
+  if (collab.project) document.title = T`${collab.project.name} - コメナガレ`;
   TL.dirty = true; TL.ovDirty = true; state.needsDraw = true; presence.dirty = true;
 }
 $('#setLang').value = I18N.lang;

@@ -833,9 +833,14 @@ impl Agent {
                         .post(t.http("/api/login"))
                         .header("Content-Type", "application/json")
                         .send(json!({ "code": code }).to_string()),
-                )
-                .context("ワンタイムパスワードでログインできませんでした（使用済みか、期限切れかもしれません）")?;
-                session = r["token"].as_str().map(str::to_string);
+                );
+                match r {
+                    Ok(r) => session = r["token"].as_str().map(str::to_string),
+                    // AI のアプリの設定に --code を書いたままだと、2回目からは使用済みになる。
+                    // 前のログインの控えがあれば、それで入る（使えなければ、次の問い合わせで断られる）
+                    Err(_) if session.is_some() => {}
+                    Err(e) => return Err(e).context("ワンタイムパスワードでログインできませんでした（使用済みか、期限切れかもしれません）"),
+                }
             }
             let mut req = agent.get(t.http("/api/projects"));
             if let Some(s) = &session {
