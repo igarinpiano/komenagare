@@ -28,7 +28,8 @@
   - `collection.rs` — まとめフォルダ（`komenagare init --collection`。直下のプロジェクトの一覧を `komenagare.json` に持ち、git に入れる）。`komenagare <まとめフォルダ>` で全部開き、作業用の記録が無い（複製した直後）なら一覧の id で作る。動いているホストの画面から作る・外す・復元する（`/api/projects`。`--otp` なら管理者だけ、合言葉・`--no-token` ならこのパソコンから開いたときだけ（`server.rs` の `local_request`。トンネルもこのパソコンの中からつないでくるので、Host と転送のヘッダーも見る））。外すと一覧とリポジトリから外し（`git rm --cached` を一時の index で。`.gitignore` に `/名前/`）、復元は手元に無ければ外す前のコミットから取り出す（id は外す前の `komenagare.json` から）。止めている間は `komenagare init 名前`（作る・戻す）と `komenagare remove 名前`（外す）。名前は直下の1つのフォルダだけを指すように確かめ（`name_ok`）、リンクはたどらない。
     プロジェクトが自分の `.git` を持っていれば、まとめフォルダにするとき（`init --collection`・`init 名前`）にその履歴を取り込む（`absorb`。`-s ours` のマージと `read-tree --prefix`。元の `.git` は `.komenagare/git-backup/` に控える）。`komenagare split` は逆に、プロジェクトごとの履歴を切り出して（`History::split`。git subtree split と同じ考え方で、取り込む前のコミットは元のまま使う）それぞれの `.git` を作り、まとめフォルダを解除する。どちらも git の履歴に手を入れるので y/N で確かめる（`-y` で確かめない。端末でなければ止める）。画面から作るときは、自分の `.git` を持つフォルダを断る
   - `server.rs` — 配信（`index.html` に `<meta name="komenagare-host">` を差し込む）、HTTP の API、WebSocket の取り決め（ファイル冒頭に記載）。1つのホストで複数のプロジェクト（作業フォルダ）を共有する（`/ws?p=<作業フォルダの id>`）
-  - `remote.rs` — `--remote`（許された参加者が画面の「ターミナル」からホストの作業フォルダでコマンドを打つ。`git` は決まったサブコマンドだけで、ほかのプログラムを動かせるオプションや作業フォルダの外を読み書きするオプションは断る。`shell` は何でも。`--otp` のときだけ）
+  - `remote.rs` — `--remote`（許された参加者が画面の「ターミナル」からホストの作業フォルダでコマンドを打つ。`git` は決まったサブコマンドだけで、ほかのプログラムを動かせるオプションや作業フォルダの外を読み書きするオプションは断る。`shell` は何でも。`--otp` のときだけ）。
+    確かめるときの決まり: `--` の後ろの語もオプションとして見る（`--` は前のオプションの値として読まれることがある）。値がプログラムの名前になるもの（`--strategy`）は、使ってよい値だけを並べる。`mv` は入れない（断る前に実際のファイルを動かす）。途中がリンクのパスは断る（`through_symlink`・`tracked_through_symlink`）
   - `auth.rs` — 参加者ごとのワンタイムパスワード（`--otp`、`komenagare otp`）。1件1ファイルで置き、動いているホストと `komenagare otp` が同時に書いても壊れないようにする
   - `mcp.rs` — `komenagare mcp`。AI などの自動の参加者を、ブラウザと同じ取り決めでホストにつなぐ（hello に `agent: true`）。道具は `Agent::call` の1か所で、MCP（標準入出力の JSON-RPC。標準出力にはそれ以外を書かない）と手動（`--manual`・`--script`）の両方から呼ぶ（道具を足したら `tools()`・`parse_manual`・README も）。動きは「カーソルを動かす → 変更を送る → 選ぶ」を間を空けて見せる（`act`）。動画は ffmpeg でコマ（`get_frames`）と範囲（`get_clip`）を切り出す。ログインと client_key は設定の置き場所の `agents/` に控える
   - `render.rs` — `komenagare render`。`js/app.js` の `relayout` と同じ規則で配置して ASS 字幕にし、ffmpeg（libass）で焼き込む（`relayout` やコメントの定数を変えたらこちらも合わせる）
@@ -65,6 +66,9 @@
   ホストが動かす git は `workspace.rs` の `git_cmd` を通す: まとめフォルダの中のプロジェクトは自分の `.git` を持たないので、
   フォルダに HEAD・objects・refs の形のファイルを置かれると git がそこをリポジトリとして使い、その config でプログラムを動かせる。
   `check_git_dir` で断り、`safe.bareRepository=explicit` も渡す（`--remote git` の git にも。`remote.rs` の `build`）。
+  同じところ（`GIT_SAFE_CONFIG`）で `core.symlinks=false` も渡し、参加者のブランチに入っているシンボリックリンクを作らせない（作業フォルダの外を読み書きされるため）。
+  作業フォルダそのものがリンクに差し替えられていないかは `check_place` で確かめる（`meta_dir`・`load_comments`・`run`・`tm_*`）。
+  ホストの外の git が `index.lock` を持っている間の自動のコミットは、少し待ってやり直す（`retry_locked`）。
   パスは書いたとおりに読ませる（`GIT_LITERAL_PATHSPECS`。名前の `[ ]` を模様にしない）。
   1つのリポジトリに複数のプロジェクト（作業フォルダ）を入れられるよう、自動のコミットは自分のファイルだけを指定して行い（`commit` の paths）、git はプロセスの中で1つずつ動かす（`git_lock`）。
 - ホストは Ctrl+C・SIGTERM・SIGHUP（nohup で無視されていればそのまま）・Windows の閉じる／ログオフ／シャットダウンで、保存してから終わる（`main.rs` の `shutdown_signal`）。Windows では `--tunnel` の子プロセスをジョブに入れ、強制終了されても残らないようにする。
@@ -86,7 +90,7 @@
   presence の `video`（動画の長さ）で、ほかの人と同じ動画かを確かめる（`videoCheckPeer`）。「ここ見て」は `call` メッセージ（ホストは中継するだけ）。
 - つなぎ直したときは、hello に前の接続で最後に受け取った通し番号（`collab.rev`）とホストの起動ごとの id（`collab.epoch`）を付け、ホストは同じ起動で最近の記録（1000 件）に全部残っていれば snapshot に `changes`（それ以降の変更だけ）を入れて返す（`server.rs` の `changes_since`）。無ければ今まで通り全体（`comments`）。自分の変更が混ざっていても、当て直すと衝突して何も変わらない。ページを開き直したとき（タブが変わったとき）は全体を受け取る。
 - ブラウザは 20 秒ごとに `ping` を送り、`pong`（か何か）が返らなければつなぎ直す（`collabPing`）。ホストは 2 分間何も届かない接続を切る（`server.rs` の `IDLE_TIMEOUT`。裏のタブの timer は 1 分に 1 回ほどに間引かれるので、これより短くしない）。
-- ホストの `--remote` で許された人には、snapshot の `remote` が付き、「⌨ ターミナル」（`#termDlg`）から `run` / `run_stop` を送れる。出力は `run_out`、終わりは `run_end`（`term`）。
+- ホストの `--remote` で許された人には、snapshot の `remote` が付き、「⌨ ターミナル」（`#termDlg`）から `run` / `run_stop` を送れる。出力は `run_out`、終わりは `run_end`（`term`。ホストは `commands.log` に記録してから送る）。
   許すかどうかはホストが決める（画面で隠すだけに頼らない）。`--remote-users` に名前で挙げた人のワンタイムパスワードは、自分も打てる人かホストの人（起動時の URL で入った人。セッションの `startup`）だけが画面から発行できる（`admin_otp_handler`）。git で使えるサブコマンドやオプションを増やすときは、ほかのプログラムを動かせないか・作業フォルダの外を読み書きできないかを確かめ、`remote.rs` のテストに足す。
 - 自動の参加者（hello の `agent`。`komenagare mcp`）は peers に `agent` が付き、管理者だけが `hold` で一時停止・再開できる（参加者の一覧のボタン。管理者かは snapshot の `admin`。`--otp` なら管理者のセッション、それ以外はこのパソコンから開いた人（`local_request`）。自動の参加者は管理者にしない。ホストが確かめる）。止めている間、ホストはその参加者の変更を断り（`held` を返す。`Inner.held` に client で覚えるので、つなぎ直しても止めたまま）、peers の `held` に止めた人の名前を出す。人の編集は止められない。presence の `note` は、いましていることの短い説明。
 - 変更履歴は、ひとりのときは `state.changeLog`（`recordChange`）、共同編集のときはホストの記録（`history` メッセージ）を出す。

@@ -1,6 +1,6 @@
 [package]
 name = "komenagare"
-version = "0.14.0"
+version = "0.14.1"
 edition = "2021"
 description = "コメナガレ（komenagare）を複数人で編集するためのホスト"
 license = "Apache-2.0"
@@ -20,7 +20,8 @@ mime_guess = "2"
 rand = "0.9"
 rust-embed = { version = "8", features = ["include-exclude", "debug-embed"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# 1.0.157 より前は、参加者が送る入れ子の深い JSON でホストが落ちる（RUSTSEC-2026-0650。axum が raw_value を使うため）
+serde_json = "1.0.157"
 ureq = "3"
 ttf-parser = "0.25"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "process", "fs", "net", "signal", "time", "io-std", "io-util"] }

@@ -160,7 +160,7 @@ pub fn parse_time(s: &str) -> Option<f64> {
         }
         acc = acc * 60.0 + v;
     }
-    Some(acc)
+    acc.is_finite().then_some(acc)
 }
 
 #[cfg(test)]

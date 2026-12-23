@@ -683,6 +683,20 @@ async fn run(args: Args) -> Result<()> {
         .remote
         .map(|mode| remote::Remote::new(mode, &args.remote_users));
     let coll_dir = coll.as_ref().map(|c| c.dir.clone());
+    if let (Some(remote::Mode::Git), server::Access::Otp(a)) = (args.remote, &access) {
+        // まとめフォルダの中のプロジェクトは、まとめフォルダとして1つで確かめる
+        let dirs: Vec<PathBuf> = coll_dir
+            .iter()
+            .cloned()
+            .chain(
+                projects
+                    .iter()
+                    .map(|(p, _)| p.dir.clone())
+                    .filter(|d| coll_dir.as_ref().is_none_or(|c| !d.starts_with(c))),
+            )
+            .collect();
+        check_remote_git(&dirs, a.dir(), args.log.as_deref())?;
+    }
     let server = server::Server::new(
         projects,
         coll,
@@ -694,9 +708,7 @@ async fn run(args: Args) -> Result<()> {
         },
     );
 
-    let addr: SocketAddr = format!("{}:{}", args.host, args.port)
-        .parse()
-        .context("--host / --port の指定が正しくありません")?;
+    let addr = listen_addr(&args.host, args.port)?;
     let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| {
         format!("{addr} で待ち受けできません（--port で別のポートを指定してください）")
     })?;
@@ -743,16 +755,7 @@ async fn run(args: Args) -> Result<()> {
         server::Access::Otp(a) => (String::new(), format!("?otp={}", a.issue_startup()?.code)),
         server::Access::None => (String::new(), String::new()),
     };
-    let local = format!(
-        "http://{}:{}/{}",
-        if addr.ip().is_unspecified() {
-            "127.0.0.1".into()
-        } else {
-            addr.ip().to_string()
-        },
-        addr.port(),
-        open_query
-    );
+    let local = format!("http://{}/{}", open_addr(addr), open_query);
     println!("komenagare {}", env!("CARGO_PKG_VERSION"));
     if let Some(d) = &coll_dir {
         println!(
@@ -761,7 +764,7 @@ async fn run(args: Args) -> Result<()> {
             if matches!(server.access, server::Access::Otp(_)) {
                 "管理者"
             } else {
-                "入れる人みんな"
+                "このパソコンで開いた人"
             }
         );
     }
@@ -1224,7 +1227,9 @@ fn import(ws: &Workspace, store: &mut Store, file: &Path) -> Result<usize> {
         ops.push(Op::Add {
             id,
             after: Fields {
-                t: Some((it.t.max(0.0) * 100.0).round() / 100.0),
+                // けた外れの時刻は上限にそろえる（無限大になると comments.jsonl に null と書いてしまい、
+                // 次から読めなくなる）
+                t: Some((it.t.clamp(0.0, server::TIME_MAX) * 100.0).round() / 100.0),
                 cmd: Some(it.cmd.split_whitespace().collect::<Vec<_>>().join(" ")),
                 text: Some(it.text.replace("\r\n", "\n").replace('\r', "\n")),
             },
@@ -1272,6 +1277,62 @@ fn check_web_dir(dir: &Path) -> Result<()> {
             "--web のフォルダに index.html がありません: {}\nコメナガレの Web アプリのフォルダ（index.html・css・js・lib があるところ）を指定してください",
             dir.display()
         );
+    }
+    Ok(())
+}
+
+/// --host と --port から、待ち受けるアドレス（IPv6 は ::1 でも [::1] でもよい）
+fn listen_addr(host: &str, port: u16) -> Result<SocketAddr> {
+    let h = host.trim();
+    let h = h
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(h);
+    let ip: std::net::IpAddr = h
+        .parse()
+        .context("--host の指定が正しくありません（127.0.0.1 や 0.0.0.0 のような IP アドレスで指定してください）")?;
+    Ok(SocketAddr::new(ip, port))
+}
+
+/// このパソコンで開くときのアドレス（全部のアドレスで待ち受けているなら 127.0.0.1）
+fn open_addr(addr: SocketAddr) -> SocketAddr {
+    if addr.ip().is_unspecified() {
+        SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), addr.port())
+    } else {
+        addr
+    }
+}
+
+/// --remote git の参加者は、git add・git checkout などで、リポジトリの中のファイルを何でも読み書きできる。
+/// ログインの記録（書き換えられると、だれにでも（管理者にも）なりすまされる）や、起動時の管理者用の URL が入る
+/// ログがその中にあれば止める。リポジトリが作業フォルダより広ければ知らせる
+fn check_remote_git(dirs: &[PathBuf], auth_dir: &Path, log: Option<&Path>) -> Result<()> {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    for dir in dirs {
+        let Some(top) = workspace::git_top(dir) else {
+            continue;
+        };
+        if real(auth_dir).starts_with(&top) {
+            bail!(
+                "ログインの記録（{}）が {} の git リポジトリの中にあるため、--remote git は使えません（コマンドを打てる人が記録を書き換えて、ほかの人になりすませるため）。--auth-dir でリポジトリの外を指定してください",
+                auth_dir.display(),
+                top.display()
+            );
+        }
+        if let Some(l) = log.filter(|l| real(l).starts_with(&top)) {
+            bail!(
+                "--log のファイル（{}）が {} の git リポジトリの中にあるため、--remote git は使えません（コマンドを打てる人が、ログに出る管理者用の URL を読めるため）。リポジトリの外を指定してください",
+                l.display(),
+                top.display()
+            );
+        }
+        if top != *dir {
+            println!(
+                "  ※ {} は {} の git リポジトリの中にあります。--remote git でコマンドを打てる人は、そのリポジトリ全体のファイルを読み書きできます",
+                dir.display(),
+                top.display()
+            );
+        }
     }
     Ok(())
 }
@@ -1379,6 +1440,52 @@ mod tests {
         assert!(is_uuid(&a));
         assert_eq!(&a[14..15], "7");
         assert!("89ab".contains(&a[19..20]));
+    }
+    #[test]
+    fn listens_on_ipv6() {
+        let a = |h: &str| listen_addr(h, 8764).map(|a| open_addr(a).to_string());
+        assert_eq!(a("127.0.0.1").unwrap(), "127.0.0.1:8764");
+        assert_eq!(a("0.0.0.0").unwrap(), "127.0.0.1:8764");
+        assert_eq!(a("::1").unwrap(), "[::1]:8764");
+        assert_eq!(a("[::1]").unwrap(), "[::1]:8764");
+        assert!(a("example.com").is_err());
+    }
+    /// けた外れの時刻のファイルを取り込んでも、comments.jsonl は読めるまま
+    #[test]
+    fn import_keeps_comments_readable() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::init(&d.path().join("w"), GitMode::Off).unwrap();
+        let file = d.path().join("a.jsonl");
+        std::fs::write(
+            &file,
+            "{\"t\":1e307,\"cmd\":\"\",\"text\":\"a\"}\n{\"t\":-5,\"cmd\":\"\",\"text\":\"b\"}\n",
+        )
+        .unwrap();
+        let mut store = Store::default();
+        assert_eq!(import(&ws, &mut store, &file).unwrap(), 2);
+        let t: Vec<f64> = ws.load_comments().unwrap().iter().map(|c| c.t).collect();
+        assert_eq!(t, [0.0, server::TIME_MAX]);
+        // CSV の時刻は「:」でつないだ結果もあふれさせない
+        assert_eq!(files::parse_time("1e308:0"), None);
+    }
+    /// --remote git の参加者に読み書きされる所に、ログインの記録やログを置かせない
+    #[test]
+    fn remote_git_needs_secrets_outside_the_repository() {
+        if !workspace::git_available() {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let ws = Workspace::init(&root.join("w"), GitMode::Auto).unwrap();
+        let dirs = [ws.dir.clone()];
+        let (inside, outside) = (ws.dir.join("auth"), root.join("auth"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        check_remote_git(&dirs, &outside, None).unwrap();
+        assert!(check_remote_git(&dirs, &inside, None).is_err());
+        let log = ws.dir.join("host.log");
+        std::fs::write(&log, "").unwrap();
+        assert!(check_remote_git(&dirs, &outside, Some(&log)).is_err());
     }
     #[test]
     fn token_length() {

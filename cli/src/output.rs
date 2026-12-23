@@ -12,9 +12,12 @@ use std::path::Path;
 
 /// 標準出力と標準エラーを path に書き足すようにする
 pub fn to_file(path: &Path) -> Result<()> {
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).append(true);
+    // 起動時の URL（合言葉や管理者用のワンタイムパスワード入り）も書くので、新しく作るなら自分だけが読めるようにする
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut file = o
         .open(path)
         .with_context(|| format!("ログのファイル {} を開けません", path.display()))?;
     writeln!(

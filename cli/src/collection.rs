@@ -138,14 +138,14 @@ impl Collection {
             if !name_ok(&e.dir) || !crate::is_uuid(&e.id) {
                 eprintln!(
                     "警告: {LIST_FILE} の「{}」は正しくないので飛ばします",
-                    e.dir
+                    crate::remote::printable(&e.dir)
                 );
                 continue;
             }
             if out.iter().any(|o| o.dir == e.dir || o.id == e.id) {
                 eprintln!(
                     "警告: {LIST_FILE} の「{}」は重なっているので飛ばします",
-                    e.dir
+                    crate::remote::printable(&e.dir)
                 );
                 continue;
             }
