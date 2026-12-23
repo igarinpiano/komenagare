@@ -15,7 +15,7 @@
 //!   GET  /api/info                       {"app":"komenagare","version"}（だれでも）
 //!   GET  /api/projects                   {"auth","me":{name,admin}|null,"projects":[{"id","name","peers":[名前]}],
 //!                                         "manage":bool,"hidden":[フォルダの名前]}（manage はプロジェクトを作る・外すことができるか。
-//!                                         まとめフォルダで起動したときだけ。--otp なら管理者、それ以外は入れる人みんな）
+//!                                         まとめフォルダで起動したときだけ。--otp なら管理者、それ以外はこのパソコンから開いた人）
 //!   POST /api/projects {"name","by"}     まとめフォルダにプロジェクトを作る（同じ名前の外したフォルダなら戻す）{"id","name"}
 //!   POST /api/projects/remove {"id","by"} プロジェクトを外す（フォルダとコメントは残す。つながっている人は切る）
 //!   POST /api/login {"code"}             {"token","name","admin"}（--otp のとき）
@@ -312,7 +312,7 @@ const PENDING_MAX: usize = 32;
 
 /// コメントの時刻の上限（秒。ブラウザも 1000 万秒までにする）。けた外れの時刻のコメントを入れると、
 /// 動画を開いていない人のタイムラインがその時刻まで延びて、まともに使えなくなる
-const TIME_MAX: f64 = 1e7;
+pub const TIME_MAX: f64 = 1e7;
 
 /// 変更セットとして受け取ってよいか（id の形、op の数、コメントの id・本文・コマンドの大きさ、新しい時刻の範囲）
 fn change_ok(change: &Change) -> bool {
@@ -1088,14 +1088,7 @@ fn authorize_manage(
     }
     let name = match me {
         Some(s) => s.name,
-        None => {
-            let n: String = by.trim().chars().take(40).collect();
-            if n.is_empty() {
-                "名無し".to_string()
-            } else {
-                n
-            }
-        }
+        None => auth::clean_name(by).unwrap_or_else(|| "名無し".to_string()),
     };
     Ok((c, name))
 }
@@ -1606,6 +1599,9 @@ async fn connection(
         }
         match kind {
             Some("hello") => {
+                // 名乗り直したら、動いているコマンドは止める（画面も止まったものとして扱う。前のログインで
+                // 始めたコマンドが、そのログインを取り消しても動き続けることがないように）
+                drop(running.take());
                 if v["protocol"].as_u64() != Some(PROTOCOL as u64) {
                     let _ = out_tx.send(json!({ "type": "error", "code": "protocol",
                         "message": "このページはホストと版が合いません。ページを再読み込みしてください（直らなければ komenagare を更新してください）" }).to_string());
@@ -1790,11 +1786,23 @@ async fn connection(
                     refuse("このホストでは、あなたはコマンドを打てません");
                     continue;
                 };
+                // komenagare otp revoke で取り消された・期限が切れたログインでは打てない（SESSION_CHECK を待たない）
+                if !logged_in(&server, &session) {
+                    kick(&out_tx);
+                    break;
+                }
                 if running.as_ref().is_some_and(|r| !r.task.is_finished()) {
                     refuse("前のコマンドがまだ動いています（止めてから打ってください）");
                     continue;
                 }
-                let cmd = match remote::build(r.mode, &line, &dir) {
+                let (mode, l, d) = (r.mode, line.clone(), dir.clone());
+                let built = tokio::task::spawn_blocking(move || {
+                    crate::workspace::check_place(&d).map_err(|e| e.to_string())?;
+                    remote::build(mode, &l, &d)
+                })
+                .await
+                .unwrap_or_else(|_| Err("コマンドを確かめられませんでした".into()));
+                let cmd = match built {
                     Ok(c) => c,
                     Err(e) => {
                         println!(
@@ -1821,14 +1829,18 @@ async fn connection(
                 let (stop, stop_rx) = tokio::sync::oneshot::channel();
                 let (dir, who, rid) = (dir.clone(), name.clone(), id.clone());
                 let after = hub.clone();
+                let done = out_tx.clone();
                 let task = tokio::spawn(async move {
-                    let code = remote::run(cmd, rid, send, stop_rx).await;
+                    let end = remote::run(cmd, &rid, send, stop_rx).await;
                     // git checkout・reset などで comments.jsonl が変わっていれば、すぐに合わせる
                     after.check_external();
+                    let code = end.code;
                     let _ = tokio::task::spawn_blocking(move || {
                         remote::log(&dir, &who, &line, code, now_ms())
                     })
                     .await;
+                    // 記録してから終わりを知らせる（知らせを受けてすぐ次を打っても、断らないように）
+                    let _ = done.send(end.to_json(&rid));
                 });
                 running = Some(Running { id, stop, task });
             }
@@ -1847,6 +1859,10 @@ async fn connection(
                             .to_string(),
                     );
                     continue;
+                }
+                if !logged_in(&server, &session) {
+                    kick(&out_tx);
+                    break;
                 }
                 time_machine(k, &v, &hub, &dir, &name, &email, &out_tx, &tm_gate);
             }
@@ -1901,6 +1917,13 @@ async fn connection(
     if inner.peers.remove(&conn).is_some() {
         broadcast_peers(&hub, inner);
     }
+}
+
+/// ログインがまだ使えるか（--otp のとき。取り消されていないか・期限が切れていないか）
+fn logged_in(server: &Server, session: &Option<String>) -> bool {
+    server
+        .auth()
+        .is_none_or(|a| session.as_ref().is_some_and(|s| a.alive(s)))
 }
 
 async fn apply_change(hub: &Hub, conn: u64, name: &str, email: &str, change: Change) -> String {
@@ -1976,6 +1999,7 @@ fn time_machine(
         let reply = match kind.as_str() {
             "tm_log" => {
                 match tokio::task::spawn_blocking(move || {
+                    crate::workspace::check_place(&dir)?;
                     crate::workspace::snapshots(&dir, TM_LOG_MAX)
                 })
                 .await
@@ -1989,6 +2013,7 @@ fn time_machine(
                 let c = commit.clone();
                 let show = kind == "tm_show";
                 let read = tokio::task::spawn_blocking(move || {
+                    crate::workspace::check_place(&dir)?;
                     crate::workspace::comments_at(&dir, &c).map(|(snap, comments)| {
                         // 見るときは、それぞれのコメントを最後に変えたコミットも付ける（読めなければ付けない）
                         let edits = if show {

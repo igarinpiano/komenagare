@@ -342,7 +342,9 @@ pub fn clean_name(name: &str) -> Option<String> {
         .chars()
         .take(NAME_MAX)
         .collect();
-    (!n.is_empty()).then_some(n)
+    // 長さで切ったあとの末尾の空白も除く（見た目が同じで別の名前になるのを防ぐ）
+    let n = n.trim_end();
+    (!n.is_empty()).then(|| n.to_string())
 }
 
 /// 表示の向きを変える文字（U+202A〜202E、U+2066〜2069、U+200E・200F、U+061C）
@@ -454,6 +456,15 @@ mod tests {
         let r = new_code(Kind::Random);
         assert_eq!(r.len(), 10);
         assert!(r.bytes().all(|c| RANDOM_CHARS.contains(&c)));
+    }
+
+    #[test]
+    fn names_have_no_trailing_spaces() {
+        // 長さで切ったあとに空白が残ると、見た目が同じ別の名前になる
+        let long = format!("山田{}x", " ".repeat(60));
+        assert_eq!(clean_name(&long).as_deref(), Some("山田"));
+        assert_eq!(clean_name("  山田 ").as_deref(), Some("山田"));
+        assert_eq!(clean_name(" \u{1b}\u{202e} "), None);
     }
 
     #[test]

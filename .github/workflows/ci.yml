@@ -65,7 +65,8 @@ jobs:
           # komenagare update は署名した SHA256SUMS を確かめる（テストの鍵で署名する）
           Set-Content -Encoding ascii -Path "$rel/SHA256SUMS" -Value "$hash  $name.zip"
           python -m venv "$env:RUNNER_TEMP\venv"
-          & "$env:RUNNER_TEMP\venv\Scripts\pip.exe" install -q cryptography==50.0.2
+          & "$env:RUNNER_TEMP\venv\Scripts\pip.exe" install -q --require-hashes --only-binary :all: -r .github/requirements-sign.txt
+          if ($LASTEXITCODE) { throw '署名の道具を入れられません' }
           $env:MINISIGN_SECRET_KEY = Get-Content -Raw tests/fixtures/sign/test.key
           & "$env:RUNNER_TEMP\venv\Scripts\python.exe" .github/minisign.py sign "$rel/SHA256SUMS" "komenagare-release tag:$v"
           if ($LASTEXITCODE) { throw '署名できません' }

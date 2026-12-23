@@ -207,6 +207,26 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
 
 /* ---------- 動画（コマと範囲の切り出し） ---------- */
 
+/// 切り出したコマ・動画の置き場所の既定。一時フォルダはほかのユーザーも書けるので、先回りして同じ名前の
+/// フォルダやリンクを置かれないよう、起動ごとに当てられない名前にする
+fn default_media_dir() -> &'static Path {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        std::env::temp_dir().join(format!("komenagare-mcp-{}", crate::auth::random_hex(16)))
+    })
+}
+
+/// 置き場所を作る（既定の場所なら、自分だけが読めるようにする）
+fn make_media_dir(dir: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    if dir == default_media_dir() {
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    }
+    b.create(dir)
+}
+
 pub struct Video {
     path: PathBuf,
     duration: Option<f64>,
@@ -239,7 +259,7 @@ impl Video {
             .filter(|d| d.is_finite() && *d > 0.0);
         let out_dir = match out_dir {
             Some(d) => d.to_path_buf(),
-            None => std::env::temp_dir().join(format!("komenagare-mcp-{}", std::process::id())),
+            None => default_media_dir().to_path_buf(),
         };
         Ok(Video {
             path: path.to_path_buf(),
@@ -299,7 +319,7 @@ impl Video {
 
     /// 範囲を切り出した動画（mp4。小さくして置く）
     async fn clip(&self, from: f64, to: f64, height: u64, audio: bool) -> Result<PathBuf> {
-        tokio::fs::create_dir_all(&self.out_dir).await?;
+        make_media_dir(&self.out_dir)?;
         let name = format!(
             "clip-{}-{}-{}.mp4",
             (from * 100.0).round() as u64,
@@ -813,9 +833,14 @@ impl Agent {
                         .post(t.http("/api/login"))
                         .header("Content-Type", "application/json")
                         .send(json!({ "code": code }).to_string()),
-                )
-                .context("ワンタイムパスワードでログインできませんでした（使用済みか、期限切れかもしれません）")?;
-                session = r["token"].as_str().map(str::to_string);
+                );
+                match r {
+                    Ok(r) => session = r["token"].as_str().map(str::to_string),
+                    // AI のアプリの設定に --code を書いたままだと、2回目からは使用済みになる。
+                    // 前のログインの控えがあれば、それで入る（使えなければ、次の問い合わせで断られる）
+                    Err(_) if session.is_some() => {}
+                    Err(e) => return Err(e).context("ワンタイムパスワードでログインできませんでした（使用済みか、期限切れかもしれません）"),
+                }
             }
             let mut req = agent.get(t.http("/api/projects"));
             if let Some(s) = &session {
@@ -1732,9 +1757,7 @@ pub async fn manual(agent: Agent, script: Option<&Path>, media_dir: Option<&Path
         )),
         None => Box::new(tokio::io::BufReader::new(tokio::io::stdin())),
     };
-    let dir = media_dir.map(Path::to_path_buf).unwrap_or_else(|| {
-        std::env::temp_dir().join(format!("komenagare-mcp-{}", std::process::id()))
-    });
+    let dir = media_dir.unwrap_or_else(|| default_media_dir());
     // つながるのを待つ
     if let Err(e) = agent.ready(Duration::from_secs(20)).await {
         let held = agent.0.st.lock().unwrap().held.is_some();
@@ -1796,7 +1819,7 @@ pub async fn manual(agent: Agent, script: Option<&Path>, media_dir: Option<&Path
             if let Media::Jpeg(data) = m {
                 frame_no += 1;
                 let p = dir.join(format!("frame-{frame_no:03}.jpg"));
-                match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&p, data)) {
+                match make_media_dir(dir).and_then(|_| std::fs::write(&p, data)) {
                     Ok(()) => println!("  {}", p.display()),
                     Err(e) => println!("  画像を保存できませんでした: {e}"),
                 }

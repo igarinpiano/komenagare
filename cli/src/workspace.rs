@@ -50,6 +50,14 @@ pub struct LogEntry {
     pub change: Change,
 }
 
+/// 記録の1行を読む。けた外れの通し番号のものは使わない（.komenagare は git checkout で書き換えられることがあり、
+/// 続きの番号があふれる。ブラウザは 2^53 までしか正しく扱えない）
+fn parse_log(line: &str) -> Option<LogEntry> {
+    serde_json::from_str::<LogEntry>(line)
+        .ok()
+        .filter(|e| e.rev < 1 << 53)
+}
+
 impl Workspace {
     /// 作業フォルダか（komenagare init で作ったか）
     pub fn is_workspace(dir: &Path) -> bool {
@@ -226,6 +234,7 @@ impl Workspace {
     }
 
     pub fn load_comments(&self) -> Result<Vec<Comment>> {
+        check_place(&self.dir)?;
         let path = self.dir.join(COMMENTS_FILE);
         if is_symlink(&path) {
             bail!(
@@ -252,7 +261,7 @@ impl Workspace {
         let (mut ids, mut rev, mut recent) = (HashSet::new(), 0, VecDeque::new());
         if let Some(text) = read_meta(&self.dir, LOG_FILE) {
             for line in text.lines() {
-                if let Ok(e) = serde_json::from_str::<LogEntry>(line) {
+                if let Some(e) = parse_log(line) {
                     ids.insert(e.change.id.clone());
                     rev = rev.max(e.rev);
                     recent.push_back(e);
@@ -298,7 +307,7 @@ impl Workspace {
         read_meta(&self.dir, LOG_FILE)
             .map(|text| {
                 text.lines()
-                    .filter_map(|l| serde_json::from_str::<LogEntry>(l).ok())
+                    .filter_map(parse_log)
                     .filter(|e| e.rev > saved)
                     .collect()
             })
@@ -362,8 +371,10 @@ impl Workspace {
         std::fs::rename(&tmp, self.dir.join(COMMENTS_FILE))?;
         if self.git {
             let _git = git_lock();
-            self.run_git(&["add", "--", COMMENTS_FILE])?;
-            self.commit(&[COMMENTS_FILE], message, author, email, trailers)?;
+            retry_locked(|| {
+                self.run_git(&["add", "--", COMMENTS_FILE])?;
+                self.commit(&[COMMENTS_FILE], message, author, email, trailers)
+            })?;
         }
         Ok(())
     }
@@ -436,9 +447,15 @@ pub fn check_git_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// git の決まった設定（ホストが動かす git と、--remote git の git の両方に渡す）:
-/// 見つけたフォルダそのものをリポジトリとして使わない（check_git_dir と同じ理由。git 2.38 から）
-pub const GIT_SAFE_CONFIG: (&str, &str) = ("safe.bareRepository", "explicit");
+/// git の決まった設定（ホストが動かす git と、--remote git の git の両方に渡す）
+pub const GIT_SAFE_CONFIG: [(&str, &str); 2] = [
+    // 見つけたフォルダそのものをリポジトリとして使わない（check_git_dir と同じ理由。git 2.38 から）
+    ("safe.bareRepository", "explicit"),
+    // シンボリックリンクを作らない（行き先を書いたふつうのファイルにする）。参加者が fetch した中身を
+    // checkout して作業フォルダの外へのリンクを置くと、git diff や git blame でその先のファイルを読めたり、
+    // まとめフォルダのほかのプロジェクトをリンクに差し替えて、別のフォルダで git を動かせたりする
+    ("core.symlinks", "false"),
+];
 
 /// ホストが dir で動かす git（フックは動かさない・パスは書いたとおりに読む）
 fn git_cmd(dir: &Path) -> Result<Command> {
@@ -449,12 +466,28 @@ fn git_cmd(dir: &Path) -> Result<Command> {
     // 中（husky など）だと、--remote git の参加者が checkout で置いたフックが自動のコミットで動いてしまう）
     cmd.arg("-c")
         .arg(format!("core.hooksPath={}", no_hooks_path().display()));
-    cmd.arg("-c")
-        .arg(format!("{}={}", GIT_SAFE_CONFIG.0, GIT_SAFE_CONFIG.1));
+    for (k, v) in GIT_SAFE_CONFIG {
+        cmd.arg("-c").arg(format!("{k}={v}"));
+    }
     // パスに入った [ ] や * を、ほかのファイルにも当たる模様として読ませない（プロジェクトの名前に [ ] が
     // 入っていると、ほかのプロジェクトまで git add / git rm してしまう）。模様を使うところだけ 0 にする
     cmd.env("GIT_LITERAL_PATHSPECS", "1");
     Ok(cmd)
+}
+
+/// ホストの外の git（--remote の参加者や、ホストの人が端末で打ったもの）が動いている間は、index.lock などが
+/// あって失敗する。少し待ってやり直す（やり直さないと、次に変更があるまでコミットされないまま残る）
+fn retry_locked(mut f: impl FnMut() -> Result<()>) -> Result<()> {
+    const TRIES: u32 = 8;
+    for i in 0.. {
+        match f() {
+            Err(e) if i < TRIES && format!("{e:#}").contains(".lock'") => {
+                std::thread::sleep(std::time::Duration::from_millis(50 << i.min(4)));
+            }
+            r => return r,
+        }
+    }
+    unreachable!()
 }
 
 fn run_git(dir: &Path, identity: bool, args: &[&str]) -> Result<()> {
@@ -558,7 +591,7 @@ fn parse_snapshots(text: &str) -> Vec<Snapshot> {
         .filter_map(|l| {
             let mut f = l.split('\x1f');
             let id = f.next()?.to_string();
-            let time = f.next()?.trim().parse::<u64>().ok()? * 1000;
+            let time = f.next()?.trim().parse::<u64>().ok()?.saturating_mul(1000);
             let author = f.next()?.to_string();
             let changes = f
                 .next()?
@@ -707,7 +740,7 @@ fn parse_blame(text: &str) -> Vec<Edit> {
                 }
             });
         } else if let (Some(i), Some(t)) = (cur, line.strip_prefix("committer-time ")) {
-            by[i].time = t.trim().parse::<u64>().unwrap_or(0) * 1000;
+            by[i].time = t.trim().parse::<u64>().unwrap_or(0).saturating_mul(1000);
         } else if let (Some(i), Some(a)) = (cur, line.strip_prefix("author ")) {
             by[i].author = a.to_string();
         }
@@ -749,6 +782,30 @@ pub fn git_needs_identity(dir: &Path) -> bool {
 /// dir が git の管理下か
 pub fn in_git(dir: &Path) -> bool {
     git_available() && git_out(dir, &["rev-parse", "--is-inside-work-tree"]).is_ok()
+}
+
+/// dir の入っている git のリポジトリの一番上（git の管理下でなければ None）
+pub fn git_top(dir: &Path) -> Option<PathBuf> {
+    let top = git_out(dir, &["rev-parse", "--show-toplevel"]).ok()?;
+    PathBuf::from(top.trim_end_matches(['\r', '\n']))
+        .canonicalize()
+        .ok()
+}
+
+/// git の記録（index）にあるファイルのうち、途中のフォルダがシンボリックリンクになっているもの（あれば1つ）
+pub fn tracked_through_symlink(dir: &Path) -> Option<String> {
+    let top = git_top(dir)?;
+    let files = git_out(&top, &["ls-files", "-z"]).ok()?;
+    let mut seen: HashSet<&Path> = HashSet::new();
+    for f in files.split('\0') {
+        for d in Path::new(f).ancestors().skip(1) {
+            // 同じフォルダは1度だけ確かめる
+            if !d.as_os_str().is_empty() && seen.insert(d) && is_symlink(&top.join(d)) {
+                return Some(f.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// gone（dir からの相対のフォルダ）を git から外し（ファイルはそのまま）、files を足したコミットを作る。
@@ -887,8 +944,22 @@ fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
+/// 作業フォルダ（開いたときに canonicalize した場所）が、今もその場所そのものか。まとめフォルダやリポジトリの中の
+/// 作業フォルダは、git checkout などでフォルダごとほかの場所へのリンクに差し替えられることがあり、そのまま
+/// 使うと、その先のフォルダを読み書きしたり、そこでコマンドを動かしたりしてしまう
+pub fn check_place(dir: &Path) -> Result<()> {
+    if dir.canonicalize().is_ok_and(|d| d == dir) {
+        return Ok(());
+    }
+    bail!(
+        "{} が無くなっているか、ほかの場所へのリンクに差し替えられています",
+        dir.display()
+    )
+}
+
 /// .komenagare（作業用の記録の置き場所）。本物のフォルダでなければ断る
 pub fn meta_dir(dir: &Path) -> Result<PathBuf> {
+    check_place(dir)?;
     let d = dir.join(META_DIR);
     let m =
         std::fs::symlink_metadata(&d).with_context(|| format!("{} がありません", d.display()))?;
@@ -1062,6 +1133,66 @@ pub(crate) mod tests {
         if git_available() {
             assert!(Workspace::open(tmp.path(), GitMode::Require).is_err());
         }
+    }
+
+    /// 作業フォルダごとほかの場所へのリンクに差し替えられたら（リポジトリの中の作業フォルダは git checkout で
+    /// そうなることがある）、その先は読み書きしない
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_replaced_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::init(&tmp.path().join("w"), GitMode::Off).unwrap();
+        let other = Workspace::init(&tmp.path().join("other"), GitMode::Off).unwrap();
+        assert!(check_place(&ws.dir).is_ok() && ws.load_comments().is_ok());
+        std::fs::rename(&ws.dir, tmp.path().join("moved")).unwrap();
+        assert!(check_place(&ws.dir).is_err());
+        std::os::unix::fs::symlink(&other.dir, &ws.dir).unwrap();
+        assert!(check_place(&ws.dir).is_err());
+        assert!(ws.load_comments().is_err());
+        assert!(append_meta(&ws.dir, LOG_FILE, "x\n").is_err());
+        assert!(ws.save(&Store::default(), "x", "x", "x@x", &[]).is_err());
+        assert!(!other.dir.join(META_DIR).join(LOG_FILE).exists());
+    }
+
+    /// ほかの git が index.lock を持っている間は待って、空いたらコミットする
+    #[test]
+    fn waits_for_a_locked_index() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::init(&tmp.path().join("w"), GitMode::Require).unwrap();
+        let lock = ws.dir.join(".git").join("index.lock");
+        std::fs::write(&lock, "").unwrap();
+        let l = lock.clone();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::fs::remove_file(l).unwrap();
+        });
+        let store = Store::new(vec![Comment {
+            id: "c1".into(),
+            t: 1.0,
+            cmd: String::new(),
+            text: "あ".into(),
+        }]);
+        ws.save(&store, "たろう: 追加 1", "たろう", "t@k", &[])
+            .unwrap();
+        h.join().unwrap();
+        assert_eq!(snapshots(&ws.dir, 10).unwrap()[0].subject, "たろう: 追加 1");
+    }
+
+    /// けた外れの通し番号の記録（.komenagare を書き換えられたとき）は使わない
+    #[test]
+    fn ignores_huge_revisions_in_the_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::init(&tmp.path().join("w"), GitMode::Off).unwrap();
+        let line = |rev: u64| {
+            format!("{{\"rev\":{rev},\"time\":0,\"author\":\"x\",\"change\":{{\"id\":\"c{rev}\",\"ops\":[]}}}}\n")
+        };
+        append_meta(&ws.dir, LOG_FILE, &(line(3) + &line(u64::MAX))).unwrap();
+        let (_, rev, recent) = ws.load_log(10).unwrap();
+        assert_eq!((rev, recent.len()), (3, 1));
+        assert_eq!(ws.unsaved_log(3).len(), 0);
     }
 
     #[cfg(unix)]
@@ -1532,7 +1663,7 @@ pub(crate) mod tests {
             .arg("-C")
             .arg(&ws.dir)
             .arg("-c")
-            .arg(format!("{}={}", GIT_SAFE_CONFIG.0, GIT_SAFE_CONFIG.1))
+            .arg(format!("{}={}", GIT_SAFE_CONFIG[0].0, GIT_SAFE_CONFIG[0].1))
             .args(["fetch", "ssh://example.invalid/x"])
             .output()
             .unwrap();

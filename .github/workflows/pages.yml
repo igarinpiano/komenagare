@@ -20,6 +20,7 @@ on:
       - install.ps1
       - cli/minisign.pub
       - .github/minisign.py
+      - .github/requirements-sign.txt
       - .github/workflows/pages.yml
   workflow_dispatch:
 
@@ -40,7 +41,10 @@ jobs:
         with:
           persist-credentials: false
       - name: 署名の道具を入れる
-        run: python3 -m venv "$RUNNER_TEMP/venv" && "$RUNNER_TEMP/venv/bin/pip" install -q cryptography==50.0.2
+        # 秘密鍵に触るジョブなので、間接の依存まで版とハッシュを固定したものだけを入れる
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q --require-hashes --only-binary :all: -r .github/requirements-sign.txt
       - name: 署名する
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
