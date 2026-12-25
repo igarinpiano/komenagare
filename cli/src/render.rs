@@ -252,6 +252,12 @@ struct Layout {
     alpha: f64,
     /// ステージの幅
     sw: f64,
+    /// 元のコメントの並びの中の番号
+    src: usize,
+    /// 画面に収まる段が無く、ほかのコメントに重ねて出すことになった
+    overflow: bool,
+    /// 画面に収めるために縮めた割合（1 ならそのまま）
+    shrink: f64,
 }
 
 fn key(it: &Item) -> String {
@@ -301,17 +307,17 @@ type Lane = Vec<(usize, f64)>;
 
 /// js/app.js の relayout と同じ手順で位置を決める（invisible は除く）
 fn layout(items: &[Item], st: Stage) -> Vec<Layout> {
-    let mut items: Vec<&Item> = items.iter().filter(|i| !i.text.trim().is_empty()).collect();
-    let keys: HashMap<*const Item, String> =
-        items.iter().map(|i| (*i as *const Item, key(i))).collect();
-    items.sort_by(|a, b| {
-        a.t.total_cmp(&b.t)
-            .then_with(|| keys[&(*a as *const Item)].cmp(&keys[&(*b as *const Item)]))
-    });
+    let mut items: Vec<(usize, &Item, String)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| !i.text.trim().is_empty())
+        .map(|(n, i)| (n, i, key(i)))
+        .collect();
+    items.sort_by(|a, b| a.1.t.total_cmp(&b.1.t).then_with(|| a.2.cmp(&b.2)));
     let mut out: Vec<Layout> = vec![];
     // 各レーンで今も表示中のもの（out の添字と、上からの位置 yy）
     let (mut naka, mut ue, mut shita): (Lane, Lane, Lane) = (vec![], vec![], vec![]);
-    for it in items {
+    for (src, it, key) in items {
         let o = parse_cmd(&it.cmd);
         if o.invisible {
             continue;
@@ -322,6 +328,7 @@ fn layout(items: &[Item], st: Stage) -> Vec<Layout> {
         let mut lh = fs * line_height(o.size, resized);
         let mut w = lines.iter().map(|l| text_width(l)).fold(0.0, f64::max) * fs;
         let mut h = lh * lines.len() as f64;
+        let mut shrink = 1.0;
         if o.pos != Pos::Naka {
             let limit = if o.full { st.w } else { st.w * UESHITA_RANGE };
             if w > limit {
@@ -330,6 +337,7 @@ fn layout(items: &[Item], st: Stage) -> Vec<Layout> {
                 lh *= k;
                 w = limit;
                 h *= k;
+                shrink *= k;
             }
         }
         if h > st.h {
@@ -338,6 +346,7 @@ fn layout(items: &[Item], st: Stage) -> Vec<Layout> {
             lh *= k;
             w *= k;
             h = st.h;
+            shrink *= k;
         }
         let dur = o.long.unwrap_or(DEFAULT_DURATION);
         let (start, end) = if o.pos == Pos::Naka {
@@ -364,6 +373,9 @@ fn layout(items: &[Item], st: Stage) -> Vec<Layout> {
             speed,
             alpha,
             sw: st.w,
+            src,
+            overflow: false,
+            shrink,
         };
         let pool = match l.o.pos {
             Pos::Naka => &mut naka,
@@ -382,7 +394,10 @@ fn layout(items: &[Item], st: Stage) -> Vec<Layout> {
                 yy
             }
             // 画面に収まらない → キーから決めた高さ
-            None => (hash_str(&key(it)) as f64 / 4294967296.0) * (st.h - l.h).max(0.0),
+            None => {
+                l.overflow = true;
+                (hash_str(&key) as f64 / 4294967296.0) * (st.h - l.h).max(0.0)
+            }
         };
         l.y = if l.o.pos == Pos::Shita {
             st.h - yy - l.h
@@ -394,6 +409,120 @@ fn layout(items: &[Item], st: Stage) -> Vec<Layout> {
     out
 }
 
+/// コメントが画面のどこに・いつ出るか（komenagare mcp の check_comments）。文字の幅は見積もり
+pub struct Placed {
+    /// 渡したコメントの並びの中の番号
+    pub index: usize,
+    pub start: f64,
+    pub end: f64,
+    /// 空いている段が無く、ほかのコメントに重なる
+    pub overflow: bool,
+    /// 画面に収めるために縮めた割合（1 ならそのまま）
+    pub shrink: f64,
+    /// 流れるコメントの1文字が画面にある秒数（止まるコメントは表示時間）
+    pub visible: f64,
+}
+
+/// 画面に出すときの配置を調べる（aspect は動画の幅 / 高さ）。invisible と本文が空のものは出ないので含めない
+pub fn place(items: &[Item], aspect: f64) -> Vec<Placed> {
+    layout(items, Stage::of(aspect))
+        .into_iter()
+        .map(|l| Placed {
+            index: l.src,
+            start: l.start,
+            end: l.end,
+            overflow: l.overflow,
+            shrink: l.shrink,
+            visible: if l.speed > 0.0 {
+                l.sw / l.speed
+            } else {
+                l.end - l.start
+            },
+        })
+        .collect()
+}
+
+/// コマンドの書き間違い（読まれない語）を説明する。何も無ければ空
+pub fn command_problems(cmd: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut seen: HashMap<&'static str, String> = HashMap::new();
+    for raw in cmd.split_whitespace() {
+        let t = raw.to_lowercase();
+        let Some(group) = command_group(&t) else {
+            // ニコニコ動画で使うもの（表示には関わらない）は、間違いとはみなさない
+            if !matches!(t.as_str(), "184" | "ca" | "patissier") && !t.starts_with("device:") {
+                out.push(format!(
+                    "「{raw}」というコマンドはありません（無視されます）"
+                ));
+            }
+            continue;
+        };
+        if group == "flag" {
+            continue;
+        }
+        match seen.get(group) {
+            Some(first) if *first != t => out.push(format!(
+                "「{raw}」は無視されます（先に書いた「{first}」が有効）"
+            )),
+            Some(_) => {}
+            None => {
+                seen.insert(group, t);
+            }
+        }
+    }
+    out
+}
+
+/// コマンドの種類（js/app.js の tokGroup と同じ。同じ種類のものは最初の1つが有効）。知らない語は None
+pub fn command_group(token: &str) -> Option<&'static str> {
+    let t = token.to_lowercase();
+    Some(match t.as_str() {
+        "naka" | "ue" | "shita" => "pos",
+        "big" | "medium" | "small" => "size",
+        "defont" | "gothic" | "mincho" => "font",
+        "invisible" | "full" | "ender" | "_live" => "flag",
+        _ if color_table(&t).is_some() || hex_color(&t).is_some() => "color",
+        _ => {
+            let (a, b) = t.strip_prefix('@')?.split_once('.').map_or_else(
+                || (t.strip_prefix('@').unwrap_or(""), None),
+                |(a, b)| (a, Some(b)),
+            );
+            let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+            if !digits(a) || !b.is_none_or(digits) {
+                return None;
+            }
+            "long"
+        }
+    })
+}
+
+/// コマンドの、その種類（command_group の名前）の有効な値。書いていなければ既定の値（色は #RRGGBB にそろえる）
+pub fn command_value(cmd: &str, group: &str) -> String {
+    let o = parse_cmd(cmd);
+    let first = || {
+        cmd.split_whitespace()
+            .map(str::to_lowercase)
+            .find(|t| command_group(t) == Some(group))
+    };
+    match group {
+        "color" => o.color,
+        "long" => o.long.unwrap_or(DEFAULT_DURATION).to_string(),
+        "pos" => first().unwrap_or_else(|| "naka".into()),
+        "size" => first().unwrap_or_else(|| "medium".into()),
+        "font" => first().unwrap_or_else(|| "defont".into()),
+        _ => String::new(),
+    }
+}
+
+/// コマンドから読み取る位置（上・流・下。js/app.js の TL_GROUPS の順）
+pub fn lane_group(cmd: &str) -> u64 {
+    match parse_cmd(cmd).pos {
+        Pos::Ue => 0,
+        Pos::Naka => 1,
+        Pos::Shita => 2,
+    }
+}
+
 pub struct AssOptions {
     pub width: u32,
     pub height: u32,
@@ -403,6 +532,8 @@ pub struct AssOptions {
     pub font_serif: String,
     /// 書き出す範囲の先頭（秒）。ASS の時刻はここを 0 にする
     pub start: f64,
+    /// 書き出す範囲の終わり（秒）。ここより後に出るコメントは書かない（配置を決めるのには使う）
+    pub end: Option<f64>,
     /// libass の文字の大きさの補正（font_scale。ゴシック体と明朝体）
     pub size_scale: f64,
     pub size_scale_serif: f64,
@@ -454,6 +585,9 @@ pub fn to_ass(items: &[Item], opt: &AssOptions) -> String {
         opt.width, opt.height, opt.font, (27.0 * s).round()
     );
     for l in layout(items, st) {
+        if opt.end.is_some_and(|e| l.start >= e) {
+            continue;
+        }
         let fs = l.fs * s;
         let bord = (STROKE_BASE * (l.fs / 27.0) * s).max(1.0) / 2.0;
         let black = l.o.color == "#000000";
@@ -744,7 +878,24 @@ pub fn output_shape(src: Option<(f64, f64)>, wide: bool) -> (f64, u32) {
     (aspect, sh.round() as u32)
 }
 
+/// 焼き込む ffmpeg のコマンド（字幕の一時フォルダは、動かし終わるまで持っておく）
+pub struct Prepared {
+    pub cmd: Command,
+    pub tmp: PrivateTempDir,
+}
+
 pub fn render(items: &[Item], opt: &RenderOptions) -> Result<()> {
+    let mut p = prepare(items, opt, &["-stats"])?;
+    let status = p.cmd.status().context("ffmpeg を実行できません")?;
+    drop(p.tmp);
+    if !status.success() {
+        bail!("ffmpeg が失敗しました（終了コード {:?}）", status.code());
+    }
+    Ok(())
+}
+
+/// 焼き込む ffmpeg のコマンドを作る（global は途中経過の出し方など、ffmpeg 全体のオプション）
+pub fn prepare(items: &[Item], opt: &RenderOptions, global: &[&str]) -> Result<Prepared> {
     if !ffmpeg_available() {
         bail!("ffmpeg が見つかりません。動画に焼き込むには ffmpeg（libass 付き）をインストールしてください: https://ffmpeg.org/download.html\n（--ass で字幕ファイルだけを書き出すこともできます）");
     }
@@ -769,6 +920,7 @@ pub fn render(items: &[Item], opt: &RenderOptions) -> Result<()> {
             font: opt.font.clone(),
             font_serif: opt.font_serif.clone(),
             start,
+            end: opt.end,
             size_scale: opt.font_scale.unwrap_or_else(|| font_scale(&opt.font)),
             size_scale_serif: opt
                 .font_scale
@@ -791,7 +943,8 @@ pub fn render(items: &[Item], opt: &RenderOptions) -> Result<()> {
         .unwrap_or("mp4")
         .to_lowercase();
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-hide_banner", "-loglevel", "error", "-stats", "-y"]);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    cmd.args(global);
     if start > 0.0 {
         cmd.args(["-ss", &format!("{start:.3}")]);
     }
@@ -801,7 +954,7 @@ pub fn render(items: &[Item], opt: &RenderOptions) -> Result<()> {
     cmd.current_dir(&tmp.path);
     cmd.arg("-i").arg(&video);
     // 画素が正方形でない動画は、先に見た目の大きさにしてから収める
-    let mut vf = format!("scale='trunc(iw*sar/2)*2':ih,setsar=1,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1");
+    let mut vf = fit_filter(w, h);
     if let Some(fps) = opt.fps {
         let _ = write!(vf, ",fps={fps}");
     }
@@ -826,22 +979,22 @@ pub fn render(items: &[Item], opt: &RenderOptions) -> Result<()> {
         }
     }
     cmd.arg(&output);
-    let status = cmd.status().context("ffmpeg を実行できません")?;
-    drop(tmp);
-    if !status.success() {
-        bail!("ffmpeg が失敗しました（終了コード {:?}）", status.code());
-    }
-    Ok(())
+    Ok(Prepared { cmd, tmp })
+}
+
+/// 動画を w×h に収める ffmpeg のフィルター（足りないところは黒）
+pub fn fit_filter(w: u32, h: u32) -> String {
+    format!("scale='trunc(iw*sar/2)*2':ih,setsar=1,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1")
 }
 
 /// 自分だけが使える一時フォルダ。名前はランダムで、既にあるもの（ほかのユーザーが先に作ったもの・
 /// シンボリックリンク）は使わない。Unix では 0700 で作る。消すのは Drop（途中で失敗しても消える）
-struct PrivateTempDir {
-    path: PathBuf,
+pub struct PrivateTempDir {
+    pub path: PathBuf,
 }
 
 impl PrivateTempDir {
-    fn new() -> Result<PrivateTempDir> {
+    pub fn new() -> Result<PrivateTempDir> {
         use rand::Rng;
         let base = std::env::temp_dir();
         for _ in 0..16 {
@@ -873,7 +1026,7 @@ impl Drop for PrivateTempDir {
 }
 
 /// 新しいファイルとして書く（既にあるもの・シンボリックリンクには書かない）
-fn write_new_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub fn write_new_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut f = std::fs::OpenOptions::new()
         .write(true)
@@ -1053,6 +1206,7 @@ mod tests {
                 font: "sans-serif".into(),
                 font_serif: "serif".into(),
                 start: 0.0,
+                end: None,
                 size_scale: 1.0,
                 size_scale_serif: 1.0,
             },

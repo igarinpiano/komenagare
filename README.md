@@ -230,18 +230,52 @@ claude mcp add komenagare -- komenagare mcp "http://127.0.0.1:8764/?k=合言葉"
 - URL は、ホストの起動時に出る「開く:」の URL です（合言葉 `k=` とプロジェクト `p=` も読みます）。複数のプロジェクトがあるときは `--project 名前` でも選べます。
 - `--name` は画面に出す名前です。名前を変えて何人でもつなげます（それぞれ別の参加者になります）。
 - `--otp` のホストでは、その AI 用のワンタイムパスワードを発行して `--code` で渡します（名前はワンタイムパスワードのものになります）。1回ログインすれば控えるので、次からは要りません。
-- `--video` を付けると、AI が動画の中身を見られます（ffmpeg が必要）。コマを画像で渡す `get_frames` と、範囲を小さな mp4 に切り出して場所を返す `get_clip`（`embed` で結果に動画そのものも入れる）があります。
+- `--video` を付けると、AI が動画の中身を見たり聞いたりできます（ffmpeg が必要。AI があとから `open_video` で開くこともできます）。
+- セリフは、動画と同じ名前の字幕ファイル（`.srt` / `.vtt` / `.ass`）・動画の中の字幕・`--transcript 字幕ファイル` のどれかから読みます。字幕が無ければ、[whisper.cpp](https://github.com/ggml-org/whisper.cpp) を入れて `--whisper-model ggml-….bin` を付けると文字起こしします（言葉は `--whisper-lang ja` のように指定できます）。
+- 切り出した動画や書き出したファイルは、一時フォルダに置きます。`--media-dir フォルダ` で変えられます。
 - AI は、カーソルを動かしてから1件ずつ（多いときはまとめて）書き込みます。間を空けずに書き込ませるには `--instant` を付けます。
 
-AI が使える道具: `status`（参加者の様子・選んでいるコメント）、`list_comments`、`add_comments`、`update_comments`、`delete_comments`、`look`（再生位置と選択を動かす・「ここ見て」）、`wait_for_events`（人の変更・「ここ見て」・一時停止を待つ）、`get_frames`、`get_clip`。
+AI が使える道具:
 
-**一時停止**: 参加者の一覧（右上の「共同編集」）で、AI の「一時停止」を押すと、再開するまでその AI の書き込みをホストが受け付けなくなります（AI は読むことはできます）。押せるのは管理者だけです: `--otp` のホストでは管理者、合言葉・`--no-token` のホストでは、ホストのパソコンで（127.0.0.1 で）開いた人。
+| すること | 道具 |
+|---|---|
+| 様子を見る・見せる | `status`（参加者の様子・選んでいるコメント）、`look`（再生位置と選択を動かす・「ここ見て」）、`wait_for_events`（人の変更・選択・「ここ見て」・出入り・一時停止を待つ） |
+| 動画を見る・聞く | `open_video`、`get_frames`（コマの画像。`comments` でコメントを重ねて見た目を確かめる）、`get_clip`（範囲の mp4。`comments` も使える）、`get_audio`（範囲の mp3）、`analyze_video`（場面の切り替わり・無音・音量）、`get_transcript`（セリフ） |
+| コメントを読む・直す | `list_comments`、`add_comments`、`update_comments`、`delete_comments`、`bulk_edit`（条件に当てはまるものをまとめて、ずらす・コマンドを変える・置き換える・複製する・消す） |
+| 確かめる | `check_comments`（重なり・コマンドの書き間違い・動画の終わりより後・速すぎる・重複を探す。足したり変えたりしたときの返事にも、同じ見方の注意が付く） |
+| やり直す・調べる | `undo`、`redo`、`history`（全員の変更履歴）、`revert_changes`（履歴の変更を取り消す） |
+| 衝突 | `list_conflicts`、`resolve_conflicts` |
+| 前の状態（[タイムマシン](#タイムマシン履歴をさかのぼって見る戻す)と同じく `--remote` で許された参加者だけ） | `list_snapshots`、`show_snapshot`、`restore_snapshot`（一部のコメントだけも戻せる） |
+| ファイル | `import_comments`（JSON / JSONL / CSV / XML）、`export_comments`（JSON / CSV / XML / 字幕の ASS）、`export_video`（コメントを焼き込んだ動画） |
+| プロジェクト | `list_projects`、`switch_project` |
+
+書き出しや文字起こしのように時間のかかるものは、途中で「まだ途中です（40%）」と返り、同じ引数でもう一度呼ぶと続きを待ちます。
+
+コメントを重ねたコマや動画は `komenagare render` と同じ描き方で、文字の幅を見積もって並べます。流れるコメントの重なり具合は、画面と少し違うことがあります。フォントは `--font` / `--font-serif` で変えられます。
+
+プロジェクトを作る・外すこと、参加者の招待、ターミナルのコマンドは、AI の道具にはありません（人がする管理の操作のため）。
+
+**HTTP でつなぐ**: コマンドを起動できない AI のアプリ（ブラウザで使うものなど）からは、`--http` を付けて待ち受け、URL でつなぎます（Streamable HTTP）。
+
+```sh
+komenagare mcp "http://127.0.0.1:8764/?k=合言葉" --name "Claude" --video 動画.mp4 --http               # http://127.0.0.1:8765/mcp
+komenagare mcp "http://127.0.0.1:8764/?k=合言葉" --name "Claude" --video 動画.mp4 --http --tunnel cloudflare   # インターネット越しに
+```
+
+- つなぐには、起動時に出る鍵が要ります（`Authorization: Bearer 鍵`。ヘッダーを付けられないアプリでは URL に `?k=鍵`）。鍵を持つ人は、その名前でコメントを読み書きできます。鍵は起動ごとに変わります（`--http-token` か環境変数 `KOMENAGARE_MCP_TOKEN` で決められます）。
+- 1つの `komenagare mcp` が参加者1人です。いくつものアプリから同じ URL につなぐと、同じ1人として動きます（「元に戻す」も共通です）。
+- `open_video` と `import_comments` でファイルの場所を渡して開けるのは、`--media-dir` のフォルダの中だけです。
+
+**一時停止**: 参加者の一覧（右上の「共同編集」）で、AI の「一時停止」を押すと、再開するまでその AI の書き込み（復元やコマンドも）をホストが受け付けなくなります（AI は読むことはできます）。押せるのは管理者だけです: `--otp` のホストでは管理者、合言葉・`--no-token` のホストでは、ホストのパソコンで（127.0.0.1 で）開いた人。
 
 **手で同じことをする**: `--manual` を付けると、AI と同じ道具を1行ずつ手で呼べます（確認やデバッグに）。`--script ファイル` は同じ行を並べた台本を順に実行します（`sleep 秒` で間を空けられます）。
 
 ```sh
 komenagare mcp "http://127.0.0.1:8764/?k=合言葉" --name "テスト" --video 動画.mp4 --manual
 > add 1:23 ue red | わこつ          # 1:23 に、上・赤で「わこつ」
+> preview 1:23                      # コメントを重ねたコマ
+> check                             # 重なりや書き間違いを探す
+> undo                              # 元に戻す
 > frames 10 20 4                    # 10〜20 秒のコマを 4 枚
 > clip 10 20                        # 10〜20 秒を動画で切り出す
 > help                              # ほかの書き方

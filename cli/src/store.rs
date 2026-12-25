@@ -77,6 +77,24 @@ impl Op {
             Op::Add { id, .. } | Op::Update { id, .. } | Op::Delete { id, .. } => id,
         }
     }
+
+    /// 打ち消す op（js/comment-store.js の invertChange と同じ。並びは呼ぶ側で逆にする）
+    pub fn invert(&self) -> Op {
+        match self.clone() {
+            Op::Add { id, after } => Op::Delete { id, before: after },
+            Op::Delete { id, before } => Op::Add { id, after: before },
+            Op::Update { id, before, after } => Op::Update {
+                id,
+                before: after,
+                after: before,
+            },
+        }
+    }
+}
+
+/// 打ち消す op の並び（元に戻す・取り消す）
+pub fn invert_ops(ops: &[Op]) -> Vec<Op> {
+    ops.iter().rev().map(Op::invert).collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -390,6 +408,29 @@ pub fn uuid_v7() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inverted_ops_bring_the_comments_back() {
+        let before = Store::new(vec![c("a", 1.0, "あ"), c("b", 2.0, "い")]);
+        let mut s = before.clone();
+        let ops = vec![
+            upd_text("a", "あ", "う"),
+            Op::Delete {
+                id: "b".into(),
+                before: Fields::of(&c("b", 2.0, "い")),
+            },
+            add("d", 3.0, "え"),
+            upd_text("d", "え", "お"),
+        ];
+        let ch = |ops| Change {
+            id: "x".into(),
+            ops,
+        };
+        assert!(s.apply(&ch(ops.clone()), true).conflicts.is_empty());
+        assert_eq!(s.len(), 2);
+        assert!(s.apply(&ch(invert_ops(&ops)), true).conflicts.is_empty());
+        assert!(s.same(&before));
+    }
 
     fn c(id: &str, t: f64, text: &str) -> Comment {
         Comment {

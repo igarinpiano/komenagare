@@ -95,7 +95,7 @@ struct Args {
     /// 今回は git にコミットしない（履歴を残さない）
     #[arg(long)]
     no_git: bool,
-    /// コメナガレで保存したファイル（.json / .jsonl / .csv）のコメントを取り込んでから始める
+    /// コメナガレで保存したファイル（.json / .jsonl / .csv / .xml）のコメントを取り込んでから始める
     #[arg(long, value_name = "FILE")]
     import: Option<PathBuf>,
     /// 起動したらブラウザで開く
@@ -145,7 +145,7 @@ enum Cmd {
         /// git が無ければ作らない
         #[arg(long)]
         require_git: bool,
-        /// コメナガレで保存したファイル（.json / .jsonl / .csv）のコメントを取り込む
+        /// コメナガレで保存したファイル（.json / .jsonl / .csv / .xml）のコメントを取り込む
         #[arg(long, value_name = "FILE")]
         import: Option<PathBuf>,
     },
@@ -211,12 +211,40 @@ enum Cmd {
         /// 動画ファイル（コマや範囲を AI に渡す。ffmpeg が必要）
         #[arg(long, value_name = "FILE")]
         video: Option<PathBuf>,
-        /// 切り出した動画・画像の置き場所（省略すると一時フォルダ）
+        /// 切り出した動画・書き出したファイルの置き場所（省略すると一時フォルダ）
         #[arg(long, value_name = "DIR")]
         media_dir: Option<PathBuf>,
+        /// 字幕ファイル（.srt / .vtt / .ass）。AI がセリフを読むのに使う（省略すると、動画と同じ名前の字幕か、動画の中の字幕）
+        #[arg(long, value_name = "FILE")]
+        transcript: Option<PathBuf>,
+        /// 字幕が無いときに文字起こしする whisper.cpp のモデル（ggml-….bin）
+        #[arg(long, value_name = "FILE", env = "KOMENAGARE_WHISPER_MODEL")]
+        whisper_model: Option<PathBuf>,
+        /// 文字起こしの言葉（ja・en など。auto なら自動で見分ける）
+        #[arg(long, value_name = "LANG", default_value = "auto")]
+        whisper_lang: String,
+        /// whisper.cpp のコマンド
+        #[arg(long, value_name = "CMD", default_value = "whisper-cli")]
+        whisper_cli: PathBuf,
+        /// コメントを重ねるときのゴシック体（defont / gothic）のフォント
+        #[arg(long, default_value = render::DEFAULT_FONT)]
+        font: String,
+        /// コメントを重ねるときの明朝体（mincho）のフォント
+        #[arg(long, default_value = render::DEFAULT_FONT_SERIF)]
+        font_serif: String,
         /// カーソルを動かして見せる間を空けずに、すぐ書き込む
         #[arg(long)]
         instant: bool,
+        /// 標準入出力ではなく HTTP（Streamable HTTP）で待ち受ける。このパソコンでコマンドを起動できない AI から使う。
+        /// ポートか「アドレス:ポート」。つなぐには、起動時に出る鍵が要る
+        #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = "8765", value_parser = mcp::parse_addr, conflicts_with_all = ["manual", "script"])]
+        http: Option<SocketAddr>,
+        /// --http の鍵を指定する（16 文字以上。指定しなければ起動ごとに作る）
+        #[arg(long, value_name = "TOKEN", env = "KOMENAGARE_MCP_TOKEN")]
+        http_token: Option<String>,
+        /// トンネルを始めて、--http をローカルネットワークの外から使えるようにする
+        #[arg(long, value_enum, value_name = "KIND", requires = "http")]
+        tunnel: Option<tunnel::Kind>,
         /// MCP ではなく、標準入力から1行ずつ道具を呼ぶ（help で使い方）
         #[arg(long, conflicts_with = "script")]
         manual: bool,
@@ -228,7 +256,7 @@ enum Cmd {
     Render {
         /// 元の動画
         video: Option<PathBuf>,
-        /// コメントファイル（.json / .jsonl / .csv）。省略すると今のフォルダの comments.jsonl
+        /// コメントファイル（.json / .jsonl / .csv / .xml）。省略すると今のフォルダの comments.jsonl
         #[arg(short, long, value_name = "FILE")]
         comments: Option<PathBuf>,
         /// 書き出す動画（.mp4 / .mov / .mkv / .webm）。省略すると「元の名前_comments.mp4」
@@ -346,6 +374,7 @@ fn run_render(cmd: &Cmd) -> Result<()> {
             font: font.clone(),
             font_serif: font_serif.clone(),
             start: start.unwrap_or(0.0),
+            end: *end,
             size_scale: font_scale.unwrap_or_else(|| render::font_scale(font)),
             size_scale_serif: font_scale.unwrap_or_else(|| render::font_scale(font_serif)),
         };
@@ -391,6 +420,101 @@ fn run_render(cmd: &Cmd) -> Result<()> {
     )?;
     println!("書き出しました: {}", output.display());
     Ok(())
+}
+
+/// komenagare mcp
+async fn run_mcp(cmd: &Cmd) -> Result<()> {
+    let Cmd::Mcp {
+        url,
+        name,
+        code,
+        project,
+        video,
+        media_dir,
+        transcript,
+        whisper_model,
+        whisper_lang,
+        whisper_cli,
+        font,
+        font_serif,
+        instant,
+        http,
+        http_token,
+        tunnel,
+        manual,
+        script,
+    } = cmd
+    else {
+        unreachable!()
+    };
+    for (what, file) in [
+        ("字幕ファイル", transcript),
+        ("whisper のモデル", whisper_model),
+    ] {
+        if let Some(f) = file.as_ref().filter(|f| !f.is_file()) {
+            bail!("{what}が見つかりません: {}", f.display());
+        }
+    }
+    if http.is_some() && http_token.as_ref().is_some_and(|t| t.len() < 16) {
+        bail!("--http-token は 16 文字以上にしてください（当てられないように）");
+    }
+    let agent = mcp::Agent::connect(mcp::Connect {
+        url: url.clone(),
+        name: name.clone(),
+        code: code.clone(),
+        project: project.clone(),
+        video: video.clone(),
+        media: mcp::media::Options {
+            dir: media_dir.clone(),
+            font: font.clone(),
+            font_serif: font_serif.clone(),
+            transcript: transcript.clone(),
+            whisper_model: whisper_model.clone(),
+            whisper_lang: whisper_lang.clone(),
+            whisper_cli: whisper_cli.clone(),
+        },
+        instant: *instant,
+        any_path: http.is_none(),
+        state_dir: mcp::agents_dir(),
+    })
+    .await?;
+    let Some(addr) = http else {
+        return if *manual || script.is_some() {
+            mcp::manual(agent, script.as_deref()).await
+        } else {
+            mcp::serve_stdio(agent).await
+        };
+    };
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("{addr} で待ち受けられません"))?;
+    let addr = listener.local_addr()?;
+    let token = http_token.clone().unwrap_or_else(|| auth::random_hex(24));
+    let (tunnel, public_url) = match tunnel {
+        Some(kind) => {
+            let (t, url) = tunnel::start(*kind, addr.port(), &[]).await?;
+            (Some(t), Some(url))
+        }
+        None => (None, None),
+    };
+    let base = public_url
+        .clone()
+        .unwrap_or_else(|| format!("http://{addr}/"));
+    println!("MCP サーバー（HTTP）: {base}mcp");
+    println!("  鍵: Authorization: Bearer {token}");
+    println!("  ヘッダーを付けられないアプリでは: {base}mcp?k={token}");
+    println!("  この鍵を持つ人は「{name}」としてコメントを読み書きできます。終了: Ctrl+C");
+    if !addr.ip().is_loopback() {
+        println!("  注意: http のままなので、同じネットワークの人に鍵を読まれることがあります（外から使うなら --tunnel を）");
+    }
+    let r = tokio::select! {
+        r = mcp::serve_http(agent, listener, mcp::HttpOptions { token, public_url }) => r,
+        _ = shutdown_signal() => Ok(()),
+    };
+    if let Some(t) = tunnel {
+        t.stop().await;
+    }
+    r
 }
 
 #[tokio::main]
@@ -539,33 +663,8 @@ async fn run(args: Args) -> Result<()> {
         }
         return Ok(());
     }
-    if let Some(Cmd::Mcp {
-        url,
-        name,
-        code,
-        project,
-        video,
-        media_dir,
-        instant,
-        manual,
-        script,
-    }) = &args.cmd
-    {
-        let agent = mcp::Agent::connect(mcp::Connect {
-            url: url.clone(),
-            name: name.clone(),
-            code: code.clone(),
-            project: project.clone(),
-            video: video.clone(),
-            media_dir: media_dir.clone(),
-            instant: *instant,
-        })
-        .await?;
-        return if *manual || script.is_some() {
-            mcp::manual(agent, script.as_deref(), media_dir.as_deref()).await
-        } else {
-            mcp::serve(agent).await
-        };
+    if let Some(cmd @ Cmd::Mcp { .. }) = &args.cmd {
+        return run_mcp(cmd).await;
     }
     if let Some(Cmd::Otp { cmd, auth_dir }) = &args.cmd {
         return run_otp(cmd, auth_dir.as_deref());

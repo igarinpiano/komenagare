@@ -34,7 +34,7 @@
 //!   {"type":"history","limit":N}                             最近の変更を求める
 //!   {"type":"presence","state":{...}}                        自分の再生位置・選択・カーソルなど（ほかの人に配るだけ）
 //!   {"type":"call","state":{"t":秒,"sel":[...]}}             「ここ見て」（ほかの人に一度だけ配る。覚えない）
-//!   {"type":"hold","id":接続id,"on":bool}                    自動の参加者（agent）を一時停止する・再開する（管理者だけ。止めている間、その参加者の変更は受け付けない）
+//!   {"type":"hold","id":接続id,"on":bool}                    自動の参加者（agent）を一時停止する・再開する（管理者だけ。止めている間、その参加者の変更・復元・コマンド・衝突の片づけは受け付けない）
 //!   {"type":"ping"}                                          生きているかの確認（pong が返る）。何も届かない接続は切る
 //!   {"type":"conflict_add","conflicts":[{"key":..,...}]}     「あとで」にした衝突を全員に見せる
 //!   {"type":"conflict_done","keys":[...]}                    衝突を解決した（一覧から外す）
@@ -851,7 +851,7 @@ pub(crate) fn web_path_ok(path: &str) -> bool {
 }
 
 /// 長さ以外の時間で中身が分からないように比べる
-fn same_secret(a: &str, b: &str) -> bool {
+pub fn same_secret(a: &str, b: &str) -> bool {
     a.len() == b.len()
         && a.bytes()
             .zip(b.bytes())
@@ -861,7 +861,7 @@ fn same_secret(a: &str, b: &str) -> bool {
 
 /// WebSocket をつないできたページが、このホストから配信したものか（ほかのサイトのページから勝手に
 /// つながれないように）。Origin が無いのはブラウザ以外なので通す
-fn same_origin(headers: &HeaderMap, public_url: Option<&str>) -> bool {
+pub fn same_origin(headers: &HeaderMap, public_url: Option<&str>) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
     };
@@ -935,7 +935,7 @@ fn local_request(peer: &std::net::SocketAddr, headers: &HeaderMap) -> bool {
 }
 
 /// Host の名前の部分（ポートを除き、小文字。IPv6 の [..] は外す。末尾の「.」も除く）
-fn host_name(host: &str) -> String {
+pub fn host_name(host: &str) -> String {
     let host = host.trim().to_ascii_lowercase();
     let name = if let Some(rest) = host.strip_prefix('[') {
         rest.split(']').next().unwrap_or("").to_string()
@@ -1507,6 +1507,13 @@ async fn connection(
                     None => break,
                 },
                 r = async { pending.as_mut().unwrap().await }, if pending.is_some() => {
+                    // 全体（snapshot）は、受け取り口をもらう前に out_rx に入っている。先に送り切る
+                    // （あとから起きた変更を先に送ると、そのあとの snapshot で消えて、相手の画面がずれる）
+                    while let Ok(m) = out_rx.try_recv() {
+                        if sink.send(Message::Text(m.into())).await.is_err() {
+                            return;
+                        }
+                    }
                     pending = None;
                     rx = r.ok();
                 }
@@ -1637,10 +1644,9 @@ async fn connection(
                 joined = true;
                 drop(waiting_login.take());
                 let mut inner = hub.inner.lock().await;
-                // 全体（snapshot）を作るのと同じロックの中で受け取り始める（取りこぼさないように）
-                if let Some(tx) = sub_tx.take() {
-                    let _ = tx.send(hub.tx.subscribe());
-                }
+                // 全体（snapshot）を作るのと同じロックの中で受け取り始める（取りこぼさないように）。
+                // 送る側に渡すのは、snapshot を送る列に入れてから（snapshot より先に届けないように）
+                let sub = sub_tx.take().map(|tx| (tx, hub.tx.subscribe()));
                 let (presence, color) = match inner.peers.remove(&conn) {
                     Some(p) => (p.presence, p.color),
                     None => (None, free_color(&inner.peers)),
@@ -1681,6 +1687,9 @@ async fn connection(
                             json!({ "type": "presence", "id": id, "state": state }).to_string(),
                         );
                     }
+                }
+                if let Some((tx, rx)) = sub {
+                    let _ = tx.send(rx);
                 }
                 broadcast_peers(&hub, &inner);
             }
@@ -1758,6 +1767,9 @@ async fn connection(
                 }
             }
             Some("conflict_done") => {
+                if held_by(&hub, agent, &client).await.is_some() {
+                    continue;
+                }
                 let keys: HashSet<&str> = v["keys"]
                     .as_array()
                     .into_iter()
@@ -1786,6 +1798,11 @@ async fn connection(
                     refuse("このホストでは、あなたはコマンドを打てません");
                     continue;
                 };
+                // 一時停止中の自動の参加者は、コマンドでもコメントを変えられる（git restore など）ので断る
+                if let Some(by) = held_by(&hub, agent, &client).await {
+                    refuse(&format!("一時停止中です（{by} さんが止めました）"));
+                    continue;
+                }
                 // komenagare otp revoke で取り消された・期限が切れたログインでは打てない（SESSION_CHECK を待たない）
                 if !logged_in(&server, &session) {
                     kick(&out_tx);
@@ -1864,6 +1881,16 @@ async fn connection(
                     kick(&out_tx);
                     break;
                 }
+                // 復元はコメントを変えるので、一時停止中の自動の参加者にはさせない（見るのはよい）
+                if k == "tm_restore" {
+                    if let Some(by) = held_by(&hub, agent, &client).await {
+                        let _ = out_tx.send(
+                            json!({ "type": k, "commit": v["commit"], "error": format!("一時停止中です（{by} さんが止めました）") })
+                                .to_string(),
+                        );
+                        continue;
+                    }
+                }
                 time_machine(k, &v, &hub, &dir, &name, &email, &out_tx, &tm_gate);
             }
             Some("history") => {
@@ -1890,12 +1917,10 @@ async fn connection(
                     continue;
                 }
                 // 一時停止中の自動の参加者の変更は受け付けない（再開されたら送り直してくる）
-                if agent {
-                    if let Some(by) = hub.inner.lock().await.held.get(&client) {
-                        let _ = out_tx
-                            .send(json!({ "type": "held", "id": change.id, "by": by }).to_string());
-                        continue;
-                    }
+                if let Some(by) = held_by(&hub, agent, &client).await {
+                    let _ = out_tx
+                        .send(json!({ "type": "held", "id": change.id, "by": by }).to_string());
+                    continue;
                 }
                 let reply = apply_change(&hub, conn, &name, &email, change).await;
                 let _ = out_tx.send(reply);
@@ -1917,6 +1942,14 @@ async fn connection(
     if inner.peers.remove(&conn).is_some() {
         broadcast_peers(&hub, inner);
     }
+}
+
+/// 自動の参加者（agent）が一時停止中なら、止めた人の名前（人は止められない）
+async fn held_by(hub: &Hub, agent: bool, client: &str) -> Option<String> {
+    if !agent {
+        return None;
+    }
+    hub.inner.lock().await.held.get(client).cloned()
 }
 
 /// ログインがまだ使えるか（--otp のとき。取り消されていないか・期限が切れていないか）
