@@ -48,7 +48,13 @@ impl Host {
         name: &str,
         code: Option<String>,
     ) -> Agent {
-        let a = Agent::connect(Connect {
+        let a = self.connect(addr, name, code).await;
+        a.ready(Duration::from_secs(10)).await.unwrap();
+        a
+    }
+    /// つなぎ始めるだけ（中身が届くのは待たない）
+    async fn connect(&self, addr: std::net::SocketAddr, name: &str, code: Option<String>) -> Agent {
+        Agent::connect(Connect {
             url: format!("http://{addr}/?k=key"),
             name: name.into(),
             code,
@@ -63,9 +69,7 @@ impl Host {
             state_dir: Some(self.tmp.path().join("agents")),
         })
         .await
-        .unwrap();
-        a.ready(Duration::from_secs(10)).await.unwrap();
-        a
+        .unwrap()
     }
     fn human(&self) -> String {
         format!("ws://{}/ws?k=key", self.addr)
@@ -543,6 +547,9 @@ async fn changes_while_disconnected_become_events() {
     )
     .await;
     same(&a, &b).await;
+    // つなぎ始めてすぐに読んでも、中身が届くのを待ってから答える
+    let c = host.connect(host.addr, "C", None).await;
+    assert_eq!(all(&c).await.len(), 1);
     a.0.st.lock().unwrap().events.clear();
     relay.set(false);
     a.wait_for(Duration::from_secs(10), |st| (!st.connected).then_some(()))

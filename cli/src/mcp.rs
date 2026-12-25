@@ -1360,6 +1360,27 @@ impl Agent {
         if let Some(e) = tools::unknown_args(name, args) {
             return Reply::err(e);
         }
+        // つながってすぐ、まだ中身が届いていないのに「コメントはありません」と答えない
+        if ![
+            "status",
+            "wait_for_events",
+            "list_projects",
+            "switch_project",
+        ]
+        .contains(&name)
+        {
+            let first = self
+                .wait_for(READY_WAIT, |st| match &st.fatal {
+                    Some(f) => Some(Err(format!("ホストにつなげません: {f}"))),
+                    None => st.synced.then_some(Ok(())),
+                })
+                .await;
+            match first {
+                Some(Ok(())) => {}
+                Some(Err(e)) => return Reply::err(e),
+                None => return Reply::err("ホストにつながっていません（つなぎ直しています）。しばらくしてからやり直してください"),
+            }
+        }
         let r = match name {
             "status" => Ok(self.tool_status()),
             "look" => self.tool_look(args).await,
@@ -1490,11 +1511,14 @@ mod host_tests;
 mod tests {
     use super::*;
 
-    /// ホストにつながっていない参加者（送ったものは捨てる）
+    /// ホストにつながっていない参加者（送ったものは捨てる。中身は空で届いたことにする）
     pub(super) fn offline_agent() -> Agent {
         let (out, _) = mpsc::unbounded_channel();
         Agent(Arc::new(Shared {
-            st: Mutex::new(State::default()),
+            st: Mutex::new(State {
+                synced: true,
+                ..Default::default()
+            }),
             out,
             notify: Notify::new(),
             name: "AI".into(),
