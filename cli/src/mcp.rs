@@ -1573,6 +1573,7 @@ mod tests {
     #[test]
     fn messages_update_state() {
         let sh = offline_agent().0;
+        sh.st.lock().unwrap().synced = false;
         sh.on_message(&json!({ "type": "snapshot", "you": 7, "name": "AI", "comments": [{ "id": "a", "t": 1.0, "cmd": "", "text": "x" }] }).to_string());
         assert!(sh.st.lock().unwrap().connected);
         // ほかの人の変更
