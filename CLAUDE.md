@@ -17,7 +17,7 @@
 - `js/i18n.js` — 画面の言葉（日本語・英語）。`?lang=en` / `?lang=ja` で切り替え、このブラウザで覚える（localStorage の `komenagare.lang`）。設定から変えたときは開き直さず、その場で切り替える（`I18N.setLang` が index.html の言葉を置き換え・戻し、`js/app.js` の `langApply` が JS の出している言葉を出し直す。言葉を定数に入れて持たない（使うときに `T` を呼ぶ）。利用者が書いたものが出る所は `SKIP` に入れる）。JS の言葉は `T('…')` と ``T`…${x}…` ``（キーは `${}` を `{0}` `{1}` … にしたもの）で書き、英語は `EN` から引く。index.html の言葉は開いたときに置き換え、使い方は `HELP_EN` を出す。`js/vim-engine.js`・`js/export-core.js` は `KT`（Node のテストでは日本語のまま）。書き出しのワーカーには URL の `?lang=` で渡す
 - `js/term-ansi.js` — ターミナル（`--remote`）の出力の色（ANSI のエスケープシーケンス）の読み取りと、行の種類（失敗・警告・ヒント。`termLineKind`）の見分け（DOM 非依存。Node からも `require` できる）。標準エラーには成功したときの経過（git push など）も出るので、標準エラーというだけでは赤くしない。失敗の行を見分けられずに失敗したときだけ、標準エラーを赤くする（`js/app.js` の `termEnd`）
 - `js/app.js` — アプリ本体（1つの IIFE。上のファイルのグローバルを使う）
-- `lib/` — 同梱ライブラリ（Mediabunny、MPL-2.0。classic スクリプト版でグローバル `Mediabunny`）
+- `lib/` — 同梱ライブラリ（classic スクリプト版）。Mediabunny（MPL-2.0。グローバル `Mediabunny`）と、numeric-text-animation（Apache-2.0。グローバル `NumericText`。リリースの `dist/*.min.js` をそのまま置く。AI のしていることの文字に使う。`rollText`）
 - `Cargo.toml` — CLI の workspace（cross がリポジトリの直下をコンテナに入れるよう、ここに置く。`Cargo.lock` と `target/` もここ）
 - `cli/` — `komenagare` コマンド（Rust）。Web アプリを内蔵して配信し、WebSocket で変更を受け渡す
   - `build.rs` — 配布物の種類（ターゲット）を埋め込む（`komenagare update` が同じ種類を取る）
@@ -34,7 +34,7 @@
   - `mcp.rs`・`mcp/` — `komenagare mcp`。AI などの自動の参加者を、ブラウザと同じ取り決めでホストにつなぐ（hello に `agent: true`）。人が画面でできる編集は、道具でもできるようにする（画面に編集の機能を足したら、道具にも足すか考える）。
     道具は `Agent::call` の1か所で、MCP（標準入出力・HTTP）と手動（`--manual`・`--script`）の両方から呼ぶ。道具を足したら `mcp/tools.rs`（説明・引数・性質）・`mcp/manual.rs`・README の表も（README に無いとテストが落ちる）。引数の名前の間違いは `unknown_args` が断るので、使う引数は必ず `tools.rs` に書く。
     - `mcp.rs` — 接続・手元の状態・変更の送信（`commit`）と見せ方（`act`。「カーソルを動かす → 変更を送る → 選ぶ」を間を空けて見せる）。つなぎ直しは `since` / `epoch` で、切れていた間のほかの人の変更も出来事にする。待つのをやめた変更は `abandoned` にし、遅れて来た返事は手元に当てる（捨てるとホストとずれる）。ログインと client_key は設定の置き場所の `agents/` に控える
-    - AI の動きを人が見られるようにする: 道具はどれも、見ているところ（`State::point`。コメントを指すときは presence の `cur.id` にそのコメントの id を付け、画面がその段にカーソルを出す）と、していること（`tools::doing`。変更する道具は `act` が書く）を配る。すぐ終わる道具でも読めるよう、していることは少し残してから消す（`settle_note`）。道具を足したら `tools::doing` にも足す（無いとテストが落ちる）
+    - AI の動きを人が見られるようにする: 道具はどれも、見ているところ（`State::point`。コメントを指すときは presence の `cur.id` にそのコメントの id を付け、画面がその段にカーソルを出す）と、していることの種類（`tools::doing`）と進み具合（`State::progress`）を presence の `act` で配る。すぐ終わる道具でも読めるよう少し残し、そのあとは `think`、しばらく何も無ければ消す（`settle`）。AI が `look` の note で書いたことは `say` で配る。道具を足したら `tools::doing` に、種類を足したら `js/app.js` の `AGENT_ACTS` にも足す（無いとテストが落ちる）
     - `mcp/rpc.rs` — MCP の取り決め。要求ごとに版を名乗る世代（2026-07-28）と `initialize` の世代（2025-11-25 まで）の両方に答える。標準出力には JSON-RPC 以外を書かない。`--http` は鍵と Origin を確かめ、セッションは作らない。AI が渡したパスは `local_path` を通す（HTTP では `--media-dir` の外を開かせない）
     - `mcp/edit.rs`（読む・直す・`bulk_edit`・`check_comments`・読み込み・書き出し）、`mcp/history.rs`（元に戻す・履歴・衝突・タイムマシン・プロジェクト）、`mcp/watch.rs`（様子・出来事・動画の道具）、`mcp/media.rs`（ffmpeg・文字起こし）、`mcp/jobs.rs`（時間のかかる仕事。1回の呼び出しで終わらなければ途中と返し、同じ引数で呼ばれたら続きを待つ。取り消されたら止める）、`mcp/host_tests.rs`（動いているホストにつなぐテスト）
     - 衝突の記録（`on_ack`）と解決（`tool_resolve`）は `js/app.js` の `collabAddConflicts`・`conflictResolve` と同じ形・同じ規則にする（ホストに預けて画面と受け渡すため）
@@ -99,7 +99,7 @@
 - ブラウザは 20 秒ごとに `ping` を送り、`pong`（か何か）が返らなければつなぎ直す（`collabPing`）。ホストは 2 分間何も届かない接続を切る（`server.rs` の `IDLE_TIMEOUT`。裏のタブの timer は 1 分に 1 回ほどに間引かれるので、これより短くしない）。
 - ホストの `--remote` で許された人には、snapshot の `remote` が付き、「⌨ ターミナル」（`#termDlg`）から `run` / `run_stop` を送れる。出力は `run_out`、終わりは `run_end`（`term`。ホストは `commands.log` に記録してから送る）。
   許すかどうかはホストが決める（画面で隠すだけに頼らない）。`--remote-users` に名前で挙げた人のワンタイムパスワードは、自分も打てる人かホストの人（起動時の URL で入った人。セッションの `startup`）だけが画面から発行できる（`admin_otp_handler`）。git で使えるサブコマンドやオプションを増やすときは、ほかのプログラムを動かせないか・作業フォルダの外を読み書きできないかを確かめ、`remote.rs` のテストに足す。
-- 自動の参加者（hello の `agent`。`komenagare mcp`）は peers に `agent` が付き、管理者だけが `hold` で一時停止・再開できる（参加者の一覧のボタン。管理者かは snapshot の `admin`。`--otp` なら管理者のセッション、それ以外はこのパソコンから開いた人（`local_request`）。自動の参加者は管理者にしない。ホストが確かめる）。止めている間、ホストはその参加者の変更・`tm_restore`・`run`・`conflict_done` を断り（`held_by`。変更には `held` を返す。`Inner.held` に client で覚えるので、つなぎ直しても止めたまま）、peers の `held` に止めた人の名前を出す。人の編集は止められない。presence の `note` は、いましていることの短い説明（`peerNote`。カーソルの横・「追いかけています」・参加者の一覧に出す）。
+- 自動の参加者（hello の `agent`。`komenagare mcp`）は peers に `agent` が付き、管理者だけが `hold` で一時停止・再開できる（参加者の一覧のボタン。管理者かは snapshot の `admin`。`--otp` なら管理者のセッション、それ以外はこのパソコンから開いた人（`local_request`）。自動の参加者は管理者にしない。ホストが確かめる）。止めている間、ホストはその参加者の変更・`tm_restore`・`run`・`conflict_done` を断り（`held_by`。変更には `held` を返す。`Inner.held` に client で覚えるので、つなぎ直しても止めたまま）、peers の `held` に止めた人の名前を出す。人の編集は止められない。presence の `act` は、いましていることの種類と進み具合（`{ k, n, of, pct }`）。画面は `AGENT_ACTS` で言葉にする: カーソルの横の札（`tlAgentTags`。canvas の上に重ねる）と「追いかけています」には短い英単語（印として出すので、どの言語でも同じ。`T` で包まない）、参加者の一覧には説明（`T`）。`say` は AI が自分で書いたこと。`note` は `act` を知らない前の画面のための日本語の説明。
   自動の参加者はタイムラインの表示範囲（`view`）を送らないので、追いかけるときは `followReveal` が、相手のカーソル（無ければ再生位置）が見えるように自分のタイムラインを動かす（スマホで別のタブを見ている人を追いかけるときも同じ）。
 - 変更履歴は、ひとりのときは `state.changeLog`（`recordChange`）、共同編集のときはホストの記録（`history` メッセージ）を出す。
 - タイムマシン（`tm`・`tmOpen`。`--remote` で許された人だけ。ホストも `can_run` で確かめる）は `tm_log` / `tm_show` / `tm_restore` で git の履歴（`workspace::snapshots` / `comments_at`）を読む。

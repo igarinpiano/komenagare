@@ -500,20 +500,19 @@ async fn people_can_watch_the_agent() {
     let a = host.agent("A").await;
     let mut p = Peer::join(&host.human(), json!({ "name": "はなこ" })).await;
     p.until(|v| v["type"] == "peers").await;
-    let note = |v: &Value, s: &str| {
-        let n = v["state"]["note"].as_str().unwrap_or("");
-        let hit = if s.is_empty() {
-            n.is_empty()
-        } else {
-            n.contains(s)
-        };
-        v["type"] == "presence" && hit
+    // していることの種類（消えていれば ""）
+    let act = |v: &Value, k: &str| {
+        v["type"] == "presence" && v["state"]["act"]["k"].as_str().unwrap_or("") == k
     };
     // 書き込むとき: 先にカーソルがそのコメントを指し、入ってから選ぶ
     let c =
         json!({ "comments": [{ "t": 5, "text": "あ" }, { "t": 9, "text": "い", "cmd": "shita" }] });
     ok(&a, "add_comments", c).await;
-    let v = p.until(|v| note(v, "コメントを追加中 2/2")).await;
+    let v = p
+        .until(|v| act(v, "comment") && v["state"]["act"]["n"] == json!(2))
+        .await;
+    // 前の画面には、日本語の説明で出る
+    assert_eq!(v["state"]["note"], "コメントを追加しています 2/2");
     let cur = &v["state"]["cur"];
     let added = p.until(|v| v["type"] == "change").await;
     assert_eq!(cur["id"], added["change"]["ops"][0]["id"]);
@@ -524,17 +523,17 @@ async fn people_can_watch_the_agent() {
         })
         .await;
     assert_eq!(v["state"]["sel"][0], cur["id"]);
-    // 読むだけの道具でも、何をしているか・どこを見ているかが出て、すぐには消えない
+    // 読むだけの道具でも、何をしているか・どこを見ているかが出る。すぐには消えず、そのあとは「考えている」になる
     ok(&a, "list_comments", json!({ "from": 8 })).await;
-    let v = p.until(|v| note(v, "読んでいます")).await;
+    let v = p.until(|v| act(v, "read")).await;
     assert_eq!(
         (&v["state"]["t"], &v["state"]["cur"]["id"]),
         (&json!(8.0), &Value::Null)
     );
     let since = Instant::now();
-    p.until(|v| note(v, "")).await;
-    assert!(since.elapsed() > Duration::from_secs(1));
-    // AI が書いたことは出たままで、道具が終わればまた出る。選んだコメントを指す
+    p.until(|v| act(v, "think")).await;
+    assert!(since.elapsed() > Duration::from_millis(900));
+    // AI が書いたことは、次の道具を使っても出たまま。選んだコメントを指す
     let id = cur["id"].clone();
     ok(
         &a,
@@ -542,16 +541,32 @@ async fn people_can_watch_the_agent() {
         json!({ "select": [id], "note": "サビを考えています" }),
     )
     .await;
-    let v = p.until(|v| note(v, "サビを考えています")).await;
+    let v = p.until(|v| v["state"]["say"] == "サビを考えています").await;
     assert_eq!(
         (&v["state"]["cur"]["id"], &v["state"]["t"]),
         (&id, &json!(5.0))
     );
+    // 待っている間は「待っている」。終わったらすぐ「考えている」に戻る。ほかの道具が動いていれば、そちらを見せる
+    ok(
+        &a,
+        "wait_for_events",
+        json!({ "timeout": 0.1, "kinds": ["call"] }),
+    )
+    .await;
+    let v = p.until(|v| act(v, "wait")).await;
+    assert_eq!(v["state"]["say"], "サビを考えています");
+    p.until(|v| act(v, "think")).await;
+    let slow = a.doing("export_video", &json!({}));
+    ok(&a, "wait_for_events", json!({ "timeout": 0 })).await;
     ok(&a, "check_comments", json!({})).await;
-    p.until(|v| note(v, "確かめています")).await;
-    p.until(|v| note(v, "サビを考えています")).await;
+    p.until(|v| act(v, "render")).await;
+    let v = p.until(|v| !act(v, "render")).await;
+    assert!(act(&v, "check"), "{v}");
+    p.until(|v| act(v, "render")).await;
+    drop(slow);
     ok(&a, "look", json!({ "note": "" })).await;
-    p.until(|v| note(v, "")).await;
+    p.until(|v| act(v, "think") && v["state"]["say"] == "")
+        .await;
 }
 
 /// 途中で切れるようにする中継

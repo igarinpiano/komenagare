@@ -20,42 +20,42 @@ const SETTLE: Duration = Duration::from_millis(250);
 
 const NO_VIDEO: &str = "動画が開かれていません（open_video で開くか、komenagare mcp を --video 動画ファイル 付きで起動してください）";
 
-/// 道具が動いている間（終わったら、少しして「いましていること」を消す）
+/// 道具が動いている間
 pub(super) struct Doing<'a> {
     agent: &'a Agent,
+    seq: u64,
     keep: Duration,
 }
 
 impl Drop for Doing<'_> {
     fn drop(&mut self) {
-        self.agent.settle_note(self.keep);
+        self.agent.settle(self.seq, self.keep);
     }
 }
 
 impl Agent {
     /// 道具がいましていることを見せる。見る時刻（from・times の初め）があれば、そこへ動く
     pub(super) fn doing(&self, name: &str, args: &Value) -> Option<Doing<'_>> {
-        let note = tools::doing(name, args)?;
+        let (kind, note) = tools::doing(name, args)?;
         let waiting = name == "wait_for_events";
+        // 待っているだけなら、ほかに動いている道具の方を見せておく
+        if waiting && !self.0.st.lock().unwrap().acts.is_empty() {
+            return None;
+        }
         let at = time_arg(&args["from"])
             .or_else(|| time_arg(&args["times"][0]))
             .or_else(|| time_arg(&args["filter"]["from"]));
-        {
-            let st = self.0.st.lock().unwrap();
-            // 待っているだけなら、ほかにしていること・AI が書いたことの方を出しておく
-            if waiting && !(st.note.is_empty() && st.own_note.is_empty()) {
-                return None;
-            }
-        }
+        let mut seq = 0;
         self.show(|st| {
-            st.say(note);
+            seq = st.begin(Act::new(kind, note));
             if let Some(t) = at {
                 st.point(t, None);
             }
         });
         Some(Doing {
             agent: self,
-            keep: if waiting { Duration::ZERO } else { NOTE_KEEP },
+            seq,
+            keep: if waiting { Duration::ZERO } else { ACT_KEEP },
         })
     }
 
@@ -72,10 +72,15 @@ impl Agent {
         F: FnOnce(Progress) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<Value>> + Send + 'static,
     {
+        // 進み具合を、見ている人にも出す
+        let tick = |ratio: f64| {
+            let percent = Some((ratio * 100.0) as u32);
+            self.show(|st| st.progress(|a| a.percent = percent));
+        };
         let r = self
             .0
             .jobs
-            .run(key, keep, JOB_WAIT, report, what, start)
+            .run(key, keep, JOB_WAIT, report, what, &tick, start)
             .await?;
         Ok(r.map_err(|ratio| {
             Reply::ok(format!(
@@ -147,9 +152,7 @@ impl Agent {
                 st.sel = sel.iter().map(|c| c.id.clone()).take(200).collect();
             }
             if let Some(n) = note {
-                st.own_note = n;
-                // 前の道具の「していること」が残っていても、書いたことをすぐ出す
-                st.say("");
+                st.say = n;
             }
         });
         let mut said = String::new();

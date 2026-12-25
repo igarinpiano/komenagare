@@ -73,7 +73,9 @@ const CHUNK_BYTES: usize = 2 << 20;
 /// 元に戻せる操作の数（画面と同じ）
 const UNDO_KEEP: usize = 100;
 /// 道具が終わってから「いましていること」を残しておく時間（すぐ終わる道具でも、見ている人が読めるように）
-const NOTE_KEEP: Duration = Duration::from_millis(2500);
+const ACT_KEEP: Duration = Duration::from_millis(1500);
+/// 道具を使い終わってから「考えている」とみなす時間（AI が話し終わったかは、こちらからは分からない）
+const THINK_MAX: Duration = Duration::from_secs(60);
 /// 1つの出来事に並べるコメントの数（多すぎる変更で返事を埋めないように）
 const EVENT_ITEMS: usize = 30;
 
@@ -307,11 +309,37 @@ struct State {
     t: f64,
     sel: Vec<String>,
     cur: Option<Value>,
-    /// 道具がいましていること（終わって少ししたら消える）と、その番号（後から始めたものを消さないように）
-    note: String,
-    note_seq: u64,
-    /// AI が look で書いた、していること・考えていること（次に変えるまで出しておく。道具が動いている間は道具の方を出す）
-    own_note: String,
+    /// 動いている道具（始めた順）と、見せている「いましていること」（道具が終わっても少し残し、そのあとは「考えている」にする）
+    acts: Vec<Act>,
+    shown: Option<Act>,
+    act_seq: u64,
+    /// AI が look で書いた、していること・考えていること（次に変えるまで出しておく）
+    say: String,
+}
+
+/// いましていること。kind は種類（tools::doing。画面が言葉にする。js/app.js の AGENT_ACTS）
+#[derive(Clone)]
+struct Act {
+    seq: u64,
+    kind: &'static str,
+    /// 日本語の説明（種類を知らない前の画面に出す）
+    note: &'static str,
+    /// 進み具合（何件のうち何件）
+    count: Option<(usize, usize)>,
+    /// 進み具合（%）
+    percent: Option<u32>,
+}
+
+impl Act {
+    fn new(kind: &'static str, note: &'static str) -> Act {
+        Act {
+            seq: 0,
+            kind,
+            note,
+            count: None,
+            percent: None,
+        }
+    }
 }
 
 /// 送るもの・つなぎ直しの指示
@@ -433,19 +461,39 @@ impl State {
             None => json!({ "a": "tl", "t": t, "y": null }),
         });
     }
-    fn say(&mut self, note: impl Into<String>) {
-        self.note = note.into();
-        self.note_seq += 1;
+    /// 道具を始めた（番号を返す）
+    fn begin(&mut self, mut act: Act) -> u64 {
+        self.act_seq += 1;
+        act.seq = self.act_seq;
+        self.acts.push(act.clone());
+        self.shown = Some(act);
+        self.act_seq
+    }
+    /// いま動いている道具の進み具合
+    fn progress(&mut self, f: impl Fn(&mut Act)) {
+        let Some(a) = self.acts.last_mut() else {
+            return;
+        };
+        f(a);
+        if self.shown.as_ref().is_some_and(|s| s.seq == a.seq) {
+            self.shown = Some(a.clone());
+        }
     }
     fn presence_msg(&self, video: Option<f64>) -> String {
-        let note = match (&self.held, self.note.is_empty()) {
-            (Some(_), _) => "一時停止中",
-            (None, true) => &self.own_note,
-            (None, false) => &self.note,
+        let act = self.shown.as_ref();
+        // note は、act を知らない前の画面のため（道具の説明か、AI が書いたこと）
+        let note = match act {
+            _ if self.held.is_some() => "一時停止中".to_string(),
+            Some(a) if a.kind != "think" || self.say.is_empty() => match a.count {
+                Some((n, of)) => format!("{} {n}/{of}", a.note),
+                None => a.note.to_string(),
+            },
+            _ => self.say.clone(),
         };
         json!({ "type": "presence", "state": {
             "t": self.t, "playing": false, "rate": 1, "sel": self.sel, "view": null, "cur": self.cur,
-            "video": video.map(|d| json!({ "d": d })), "note": note,
+            "video": video.map(|d| json!({ "d": d })), "note": note, "say": self.say,
+            "act": act.map(|a| json!({ "k": a.kind, "n": a.count.map(|c| c.0), "of": a.count.map(|c| c.1), "pct": a.percent })),
         } })
         .to_string()
     }
@@ -1154,29 +1202,42 @@ impl Agent {
         self.0.send_presence();
     }
 
-    /// 「いましていること」を、keep だけ待ってから消す（その間に次のことを始めていたら、そのまま）
-    fn settle_note(&self, keep: Duration) {
-        let seq = self.0.st.lock().unwrap().note_seq;
-        let clear = move |sh: &Shared| {
-            {
-                let mut st = sh.st.lock().unwrap();
-                if st.note_seq != seq || st.note.is_empty() {
-                    return;
-                }
-                st.note.clear();
-            }
-            sh.send_presence();
+    /// 道具が終わった。「いましていること」を keep だけ残してから、まだ動いている道具か「考えている」に替える。
+    /// 次の道具が来ないまま THINK_MAX たったら消す（その間に次の道具を始めていたら、何もしない）
+    fn settle(&self, seq: u64, keep: Duration) {
+        let now = {
+            let mut st = self.0.st.lock().unwrap();
+            st.acts.retain(|a| a.seq != seq);
+            st.act_seq
         };
         let sh = self.0.clone();
-        match tokio::runtime::Handle::try_current() {
-            Ok(rt) if !keep.is_zero() => {
-                rt.spawn(async move {
-                    tokio::time::sleep(keep).await;
-                    clear(&sh);
-                });
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        rt.spawn(async move {
+            tokio::time::sleep(keep).await;
+            // 替えたら true（新しい道具を始めていれば false）
+            let set = |f: fn(&State) -> Option<Act>| {
+                {
+                    let mut st = sh.st.lock().unwrap();
+                    if st.act_seq != now {
+                        return false;
+                    }
+                    let next = f(&st);
+                    st.shown = next;
+                }
+                sh.send_presence();
+                true
+            };
+            let next = |st: &State| match st.acts.last() {
+                Some(a) => Some(a.clone()),
+                None => Some(Act::new("think", "考えています")),
+            };
+            if set(next) {
+                tokio::time::sleep(THINK_MAX).await;
+                set(|st| st.acts.last().cloned());
             }
-            _ => clear(&sh),
-        }
+        });
     }
 
     /// 変更セットを送って、ホストの返事（ack）を待つ
@@ -1318,7 +1379,8 @@ impl Agent {
             let ids = || group.iter().map(|(c, _)| c.id.clone()).take(200).collect();
             self.show(|st| {
                 st.point(at.t, Some(at));
-                st.say(format!("{what} {}/{n}", r.done + group.len()));
+                let count = Some((r.done + group.len(), n));
+                st.progress(|a| a.count = count);
                 if !select {
                     st.sel = ids();
                 }
@@ -1424,7 +1486,7 @@ impl Agent {
                 None => return Reply::err("ホストにつながっていません（つなぎ直しています）。しばらくしてからやり直してください"),
             }
         }
-        // 読む・調べる道具でも、何をしているか・どこを見ているかを、ほかの参加者に見せる
+        // 何をしているか・どこを見ているかを、ほかの参加者に見せる
         let _doing = self.doing(name, args);
         let r = match name {
             "status" => Ok(self.tool_status()),
@@ -1499,7 +1561,7 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// act が動いている間（終わったら「いましていること」を片づけ、入った変更を「元に戻す」に積む）
+/// act が動いている間（途中で取り消されても、入った変更を「元に戻す」に積む）
 struct Acting<'a> {
     agent: &'a Agent,
     undo: Option<&'a str>,
@@ -1512,7 +1574,6 @@ impl Drop for Acting<'_> {
             let ops = std::mem::take(&mut self.ops);
             self.agent.0.st.lock().unwrap().push_undo(label, ops);
         }
-        self.agent.settle_note(NOTE_KEEP);
     }
 }
 

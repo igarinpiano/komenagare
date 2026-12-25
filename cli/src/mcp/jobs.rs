@@ -101,7 +101,8 @@ impl Drop for Waiting<'_> {
 
 impl Jobs {
     /// key の仕事を（無ければ始めて）limit まで待つ。終わらなければ Ok(Err(進み具合))。
-    /// keep なら、うまくいった結果を覚えておいて次からすぐ返す
+    /// keep なら、うまくいった結果を覚えておいて次からすぐ返す。tick には進み具合（0〜1）を、1% 進むごとに渡す
+    #[allow(clippy::too_many_arguments)]
     pub async fn run<F, Fut>(
         &self,
         key: &str,
@@ -109,6 +110,7 @@ impl Jobs {
         limit: Duration,
         report: &Reporter,
         what: &str,
+        tick: &(dyn Fn(f64) + Sync),
         start: F,
     ) -> Result<Result<Value, f64>, String>
     where
@@ -140,6 +142,7 @@ impl Jobs {
             finished: false,
         };
         let deadline = tokio::time::Instant::now() + limit;
+        let mut told = -1.0;
         loop {
             let (ratio, done) = {
                 let s = rx.borrow_and_update();
@@ -151,6 +154,10 @@ impl Jobs {
                     self.0.lock().unwrap().remove(key);
                 }
                 return r.map(Ok);
+            }
+            if ratio >= told + 0.01 {
+                told = ratio;
+                tick(ratio);
             }
             report.report(
                 ratio * 100.0,
@@ -192,6 +199,7 @@ mod tests {
                     Duration::from_millis(limit),
                     &Reporter::none(),
                     "仕事",
+                    &|_| {},
                     |p| async move {
                         starts.fetch_add(1, Ordering::SeqCst);
                         p.set(0.5);
@@ -223,6 +231,7 @@ mod tests {
             Duration::from_secs(60),
             &quiet,
             "仕事",
+            &|_| {},
             |_| async move {
                 let _held = held;
                 std::future::pending::<()>().await;

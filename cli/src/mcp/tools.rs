@@ -255,28 +255,40 @@ fn build() -> Vec<Value> {
     ]
 }
 
-/// 道具が動いている間に見せる「いましていること」。None は、変更しながら自分で書くもの（act）と、見せるまでもないもの
-pub fn doing(name: &str, args: &Value) -> Option<&'static str> {
+/// 道具が動いている間に見せる「いましていること」（種類と、日本語の説明）。
+/// 種類は画面が言葉にする（js/app.js の AGENT_ACTS。足したらそこにも足す）。道具と道具の間は think
+pub fn doing(name: &str, args: &Value) -> Option<(&'static str, &'static str)> {
     let on = |k: &str| args[k].as_bool() == Some(true);
     Some(match name {
-        "wait_for_events" => "みんなの動きを待っています",
-        "open_video" => "動画を開いています",
-        "get_frames" | "get_clip" if on("comments") => "見た目を確かめています",
-        "get_frames" | "get_clip" => "動画を見ています",
-        "get_audio" => "音を聞いています",
-        "analyze_video" => "動画を調べています",
-        "get_transcript" => "セリフを読んでいます",
-        "export_video" => "動画を書き出しています",
-        "list_comments" => "コメントを読んでいます",
-        "check_comments" => "コメントを確かめています",
-        "bulk_edit" if on("dry_run") => "まとめて直す前に試しています",
-        "import_comments" => "コメントのファイルを読んでいます",
-        "export_comments" => "コメントを書き出しています",
-        "history" => "変更履歴を見ています",
-        "revert_changes" => "取り消す変更を調べています",
-        "list_conflicts" => "衝突を見ています",
-        "list_snapshots" | "show_snapshot" => "前の状態を見ています",
-        "restore_snapshot" => "前の状態に戻しています",
+        "status" | "list_projects" => ("glance", "様子を見ています"),
+        "look" if on("call") => ("call", "「ここ見て」を送っています"),
+        "look" => ("look", "見るところを動かしています"),
+        "wait_for_events" => ("wait", "みんなの動きを待っています"),
+        "open_video" => ("open", "動画を開いています"),
+        "get_frames" | "get_clip" if on("comments") => ("preview", "見た目を確かめています"),
+        "get_frames" | "get_clip" => ("watch", "動画を見ています"),
+        "get_audio" => ("listen", "音を聞いています"),
+        "analyze_video" => ("analyze", "動画を調べています"),
+        "get_transcript" => ("transcribe", "セリフを読んでいます"),
+        "export_video" => ("render", "動画を書き出しています"),
+        "list_comments" => ("read", "コメントを読んでいます"),
+        "add_comments" => ("comment", "コメントを追加しています"),
+        "update_comments" => ("edit", "コメントを直しています"),
+        "delete_comments" => ("delete", "コメントを消しています"),
+        "bulk_edit" if on("dry_run") => ("plan", "まとめて直す前に試しています"),
+        "bulk_edit" if on("delete") => ("delete", "コメントを消しています"),
+        "bulk_edit" if on("copy") => ("copy", "コメントを複製しています"),
+        "bulk_edit" => ("edit", "コメントを直しています"),
+        "check_comments" => ("check", "コメントを確かめています"),
+        "import_comments" => ("import", "コメントを読み込んでいます"),
+        "export_comments" => ("export", "コメントを書き出しています"),
+        "undo" => ("undo", "元に戻しています"),
+        "redo" => ("redo", "やり直しています"),
+        "history" | "list_snapshots" | "show_snapshot" => ("review", "変更履歴を見ています"),
+        "revert_changes" => ("revert", "変更を取り消しています"),
+        "list_conflicts" | "resolve_conflicts" => ("resolve", "衝突を片づけています"),
+        "restore_snapshot" => ("restore", "前の状態に戻しています"),
+        "switch_project" => ("switch", "プロジェクトを切り替えています"),
         _ => return None,
     })
 }
@@ -350,34 +362,26 @@ mod tests {
         assert_eq!(hint("add_comments")["destructiveHint"], json!(false));
     }
 
-    /// 道具を足したら、見ている人に何をしているか分かるようにする
+    /// 道具を足したら、見ている人に何をしているか分かるようにする（画面がその種類を知っていること）
     #[test]
     fn every_tool_shows_what_it_does() {
-        // 変更しながら自分で書くもの（act）と、見せるまでもないもの
-        let own = [
-            "status",
-            "look",
-            "add_comments",
-            "update_comments",
-            "delete_comments",
-            "bulk_edit",
-            "undo",
-            "redo",
-            "resolve_conflicts",
-            "list_projects",
-            "switch_project",
-        ];
+        let js = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../js/app.js"),
+        )
+        .unwrap();
+        let table = js.split_once("const AGENT_ACTS = {").unwrap().1;
+        let table = table.split_once("\n};").unwrap().0;
+        let known = |k: &str| table.contains(&format!("\n  {k}: ["));
+        assert!(known("think"));
         for t in tools() {
             let name = t["name"].as_str().unwrap();
-            let shown = doing(name, &json!({})).is_some();
-            assert!(shown != own.contains(&name), "{name}");
+            for on in ["", "comments", "call", "dry_run", "delete", "copy"] {
+                let (kind, note) = doing(name, &json!({ on: true })).expect(name);
+                assert!(known(kind) && !note.is_empty(), "{name}: {kind}");
+            }
         }
-        let preview = json!({ "comments": true });
-        assert_ne!(
-            doing("get_frames", &preview),
-            doing("get_frames", &json!({}))
-        );
-        assert!(doing("bulk_edit", &json!({ "dry_run": true })).is_some());
+        let preview = doing("get_frames", &json!({ "comments": true }));
+        assert_ne!(preview, doing("get_frames", &json!({})));
     }
 
     #[test]

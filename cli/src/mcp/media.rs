@@ -914,6 +914,7 @@ mod tests {
                         std::time::Duration::from_secs(20),
                         &super::super::jobs::Reporter::none(),
                         "",
+                        &|_| {},
                         |p| async move { Ok(json!(m.transcript(&p).await?.0[0].text)) },
                     )
                     .await
