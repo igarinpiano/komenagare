@@ -83,7 +83,7 @@ var HELP_EN = `
 <p class="muted" style="margin:6px 0 0">📣 (Look here) on the playback bar tells the others the current position and selected comments; they can jump there with “View”. 🔗 copies a link to the current position (or to the selected comment). Anyone who opens it jumps there (or when they open the video, if it isn’t open yet).</p>
 <p class="muted" style="margin:6px 0 0">Everyone opens their own copy of the video, so you’re told when someone’s video has a different length (a different video would put comments at the wrong moments). It also shows in the participant list.</p>
 <p class="muted" style="margin:6px 0 0">If the host was started with <code>--remote</code> and you’re allowed, “Terminal” at the top right runs commands (<code>git status</code>, <code>git push</code>, …) in the host’s project folder. Commands that ask for input don’t work. Commands are logged on the host.</p>
-<p class="muted" style="margin:6px 0 0">An AI connected with <code>komenagare mcp</code> appears in the list as a participant marked “AI”. An admin (an admin on a one-time-password host; otherwise whoever opened the page on the host computer) can press “Pause” to stop it from changing comments until resumed. Other people’s cursors and playheads are drawn gliding between the positions received; turn this off with “Interpolate collaborators’ cursors between frames” under Collaboration in Settings, where you can also choose whether their mouse cursors are shown.</p>
+<p class="muted" style="margin:6px 0 0">An AI connected with <code>komenagare mcp</code> appears in the list as a participant marked “AI”. What it is doing right now (such as “コメントを追加中 3/20”, adding comments) is shown next to its cursor, and pressing “Follow” moves your playhead and timeline to wherever the AI is looking. An admin (an admin on a one-time-password host; otherwise whoever opened the page on the host computer) can press “Pause” to stop it from changing comments until resumed. Other people’s cursors and playheads are drawn gliding between the positions received; turn this off with “Interpolate collaborators’ cursors between frames” under Collaboration in Settings, where you can also choose whether their mouse cursors are shown.</p>
 <p class="muted" style="margin:6px 0 0">The same people can use “Time Machine” to look back through earlier comments kept in git. Move the pointer or a finger near the scale on the right (older at top, now at the bottom; days are separated by faint bands, and longer ticks mean more changes in that commit) and nearby ticks magnify and show the date; press to see the comments from that time (on phones, slide and release). With many ticks the scale scrolls: the wheel on a computer, a quick swipe on a phone (press and hold briefly, then slide to choose). When all ticks fit, the wheel steps through them one at a time (under “Time Machine” in Settings you can reverse the direction, for choosing only or for scrolling too). Comments added or changed in that commit are outlined (step through them with “n changes” in the menu bar), and recently changed ones are brighter on the timeline. Playback, the timeline and export keep working while you look, but editing doesn’t. “Restore this point…” records a new commit that changes the current comments back to that point (history isn’t erased).</p>
 
 <h4>File formats</h4>
@@ -165,7 +165,7 @@ var I18N = (function (){
     'コメントはまだありません。\n動画を再生しながら下の入力欄から書き込めます。': 'No comments yet.\nPlay the video and write in the input below.',
     '再開': 'Resume', '一時停止': 'Pause', 'この参加者の書き込みを再開します': 'Let this participant write again',
     'この参加者の書き込みを止めます（再開するまで、コメントを変えられなくなります）': 'Stop this participant from writing (it can’t change comments until resumed)',
-    '一時停止中（{0}さんが止めました）': 'Paused by {0}',
+    '一時停止中（{0}さんが止めました）': 'Paused by {0}', '一時停止中': 'Paused',
     '共同編集': 'Collaboration', '言語': 'Language', '設定の項目': 'Settings sections', 'コメントリストの設定': 'Comment list settings',
     '共同編集者カーソルのフレーム補完': 'Interpolate collaborators’ cursors between frames',
     '共同編集者のマウスカーソルを出す': 'Show collaborators’ mouse cursors',
@@ -450,7 +450,7 @@ var I18N = (function (){
   }
   // 画面（index.html）の言葉を置き換える。前後の空白はそのまま
   // 利用者が書いたもの（コメント・プリセット・名前など）が出る所は置き換えない（JS が今の言語で出し直す）
-  const SKIP = 'script,style,textarea,.vim-screen,.vim-more,.term-out,.help,.list,.presets,.hist,#prList,.toasts,#conflictList,#projectsList,#restoreList,#peersList,#projectBtn,#fiVideo,#fiComments';
+  const SKIP = 'script,style,textarea,.vim-screen,.vim-more,.term-out,.help,.list,.presets,.hist,#prList,.toasts,#conflictList,#projectsList,#restoreList,#peersList,#projectBtn,#fiVideo,#fiComments,#followName,#followNote';
   // 置き換えた所は、元の日本語と置き換えた英語を控えておき、日本語に戻すときに使う（setLang）。
   // 控えた英語のままの所だけを戻す（そのあと画面が書き換えた所には触らない）
   const origText = new WeakMap(), origAttr = new WeakMap(), ATTRS = ['title', 'placeholder', 'aria-label', 'label'];

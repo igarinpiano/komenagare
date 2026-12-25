@@ -552,12 +552,24 @@ impl Agent {
         }
         // 自分が頼んだ復元なので、ほかの人の変更としては知らせない
         let rev = r["rev"].clone();
-        self.0
-            .st
-            .lock()
-            .unwrap()
-            .events
-            .retain(|e| !(e["kind"] == "change" && e["rev"] == rev));
+        let mine = |e: &Value| e["kind"] == "change" && e["rev"] == rev;
+        let ev = self
+            .wait_for(ACK_WAIT, |st| st.events.iter().find(|e| mine(e)).cloned())
+            .await
+            .unwrap_or_default();
+        self.show(|st| {
+            st.events.retain(|e| !mine(e));
+            // 戻ったコメントを選んで見せる
+            let ids = ["added", "updated"]
+                .iter()
+                .flat_map(|k| ev[*k].as_array().into_iter().flatten())
+                .filter_map(|c| c["id"].as_str().map(str::to_string));
+            st.sel = ids.collect();
+            let first = st.sel.first().and_then(|id| st.store.get(id)).cloned();
+            if let Some(c) = first {
+                st.point(c.t, Some(&c));
+            }
+        });
         Ok(Reply::ok(format!(
             "{} 件のコメントを {} の状態に戻しました（新しい変更として記録しました。やめるときは revert_changes の revs に {rev}）",
             r["count"], commit.chars().take(7).collect::<String>()

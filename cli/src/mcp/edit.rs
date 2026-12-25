@@ -735,6 +735,9 @@ impl Agent {
             head.push(format!("…ほか {more} 件"));
         }
         if args["dry_run"].as_bool() == Some(true) {
+            if let Some((c, _)) = items.first() {
+                self.show(|st| st.point(c.t, Some(c)));
+            }
             head.insert(0, "試しただけで、まだ何も変えていません（dry_run）".into());
             return Ok(Reply::ok(head.join("\n")));
         }

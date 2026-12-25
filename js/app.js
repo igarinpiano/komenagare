@@ -5704,7 +5704,7 @@ function cleanPresence(s){
       ? { t0: v.t0, span: v.span, y: cleanLane(v.y) } : null,
     cur: !c || typeof c !== 'object' ? null
       : c.a === 'st' ? (finiteOr(c.x) != null && finiteOr(c.y) != null ? { a: 'st', x: clamp(c.x, 0, 1), y: clamp(c.y, 0, 1) } : null)
-      : c.a === 'tl' && finiteOr(c.t) != null ? { a: 'tl', t: c.t, y: cleanLane(c.y) } : null,
+      : c.a === 'tl' && finiteOr(c.t) != null ? { a: 'tl', t: c.t, y: cleanLane(c.y), id: typeof c.id === 'string' && c.id.length <= 64 ? c.id : null } : null,
     // 動画の長さだけを取り出す（古い版が送ってくるファイル名は使わない）
     video: vd && typeof vd === 'object' && finiteOr(vd.d, 0) > 0 ? { d: vd.d } : null,
     // いましていることの短い説明（自動の参加者が付ける。komenagare mcp）
@@ -5887,7 +5887,7 @@ function peerEase(now){
     }
     const cur = pr.state.cur;
     // タイムラインのカーソルは、時刻と（自分の段の高さでの）縦位置で持つ
-    const to = !cur ? null : cur.a === 'st' ? { a: 'st', x: cur.x, y: cur.y } : { a: 'tl', x: cur.t, y: tlLaneToY(cur.y) };
+    const to = !cur ? null : cur.a === 'st' ? { a: 'st', x: cur.x, y: cur.y } : { a: 'tl', x: cur.t, y: peerCursorY(cur, sm) };
     const c = sm.cur;
     if (!to || !c || c.a !== to.a || k === 1) sm.cur = to;
     else {
@@ -5907,6 +5907,14 @@ function tlYToLane(cy){
   return { g: 0, l: 0 };
 }
 function tlLaneToY(p){ const G = p && TL.groups[p.g]; return G ? G.y + p.l * laneH() : 0; }
+// ほかの人のタイムラインのカーソルの縦位置。コメントを指していれば（id。自動の参加者が付ける）、この画面でのそのコメントの段。
+// 消えたばかりのコメントなら最後の段のまま。段が分からなければ（動画を見ているときなど）、見えている一番上
+function peerCursorY(cur, sm){
+  const p = cur.id && TL.laneOf.get(cur.id), G = p && TL.groups[p.g];
+  if (G){ const y = G.y + (p.lane + 0.5) * laneH(); if (sm){ sm.id = cur.id; sm.y = y; } return y; }
+  if (cur.id && sm && sm.id === cur.id) return sm.y;
+  return cur.y ? tlLaneToY(cur.y) : TL.scrollY + laneH() * 0.5;
+}
 
 function presenceState(){
   return {
@@ -5952,10 +5960,11 @@ function presenceFrame(){
   let moving = false;
   for (const pr of collab.presence.values()) if (pr.state.playing) moving = true;
   if (peerEase(performance.now())) moving = true;
+  followReveal(performance.now());
   if (moving) TL.dirty = true;
   const changed = presence.dirty;
   if (changed || moving){ presence.dirty = false; seekMarks(); stageCursors(); }
-  if (changed) listMarkPeers();
+  if (changed){ listMarkPeers(); followNoteUI(); }
   if ($('#peersDlg').open && (changed || performance.now() - presence.dlgAt > 300)) peersUpdate();
 }
 // box の子要素を n 個にそろえて返す
@@ -6060,10 +6069,10 @@ function tlDrawPeers(g){
         }
       }
     }
-    const cur = pr.sm ? pr.sm.cur : pr.state.cur && { a: pr.state.cur.a, x: pr.state.cur.t, y: tlLaneToY(pr.state.cur.y) };
+    const cur = pr.sm ? pr.sm.cur : pr.state.cur && { a: pr.state.cur.a, x: pr.state.cur.t, y: peerCursorY(pr.state.cur) };
     if (cur && cur.a === 'tl' && settings.peerCursors !== false){
       const x = tx(cur.x), y = TL_RULER + cur.y - TL.scrollY;
-      if (x >= TL_HEAD && x <= W && y >= TL_RULER && y <= H) tlDrawCursor(g, x, y, p);
+      if (x >= TL_HEAD && x <= W && y >= TL_RULER && y <= H) tlDrawCursor(g, x, y, p, peerNote(p, pr.state));
     }
   }
   g.restore();
@@ -6079,12 +6088,16 @@ function tlDrawOverviewPeers(g, H){
     g.beginPath(); g.moveTo(x - 4, 0); g.lineTo(x + 4, 0); g.lineTo(x, 5); g.closePath(); g.fill();
   }
 }
-function tlDrawCursor(g, x, y, p){
+// 自動の参加者がいましていること（AI の動きを、参加者の一覧を開かなくても分かるように、カーソルの横と「追いかけています」に出す）
+const peerNote = (p, s) => !p || !p.agent ? '' : p.held ? T('一時停止中') : s.note || '';
+function tlDrawCursor(g, x, y, p, note = ''){
   g.fillStyle = peerColor(p); g.strokeStyle = 'rgba(0,0,0,.6)'; g.lineWidth = 1;
   g.beginPath(); g.moveTo(x, y); g.lineTo(x, y + 14); g.lineTo(x + 4, y + 10); g.lineTo(x + 10, y + 10); g.closePath(); g.fill(); g.stroke();
-  const label = peerLabel(p, 12), w = g.measureText(label).width + 8;
-  g.fillStyle = peerColor(p, 0.9); rr(g, x + 8, y + 12, w, 14, 3); g.fill();
-  g.fillStyle = '#111'; g.fillText(label, x + 12, y + 19.5);
+  const label = peerLabel(p, 12) + (note ? '：' + clip(note, 30) : ''), w = g.measureText(label).width + 8;
+  // 右端で切れるときは、カーソルの左に出す
+  const lx = note && x + 8 + w > TL.W ? Math.max(TL_HEAD, x - w - 2) : x + 8;
+  g.fillStyle = peerColor(p, 0.9); rr(g, lx, y + 12, w, 14, 3); g.fill();
+  g.fillStyle = '#111'; g.fillText(label, lx + 4, y + 19.5);
 }
 
 /* ---------- 参加者の一覧と追いかける ---------- */
@@ -6186,7 +6199,47 @@ function followUI(){
   if (p) $('#player').style.setProperty('--peer', peerColor(p));
   $('#followName').textContent = p ? p.name : collab.followName;
   $('#followWaiting').hidden = !waiting;
+  followNoteUI();
   if ($('#peersDlg').open) peersRender();
+}
+// 追いかけている自動の参加者が、いましていること
+function followNoteUI(){
+  const pr = collab.follow != null ? collab.presence.get(collab.follow) : null;
+  const note = pr ? peerNote(peerOf(collab.follow), pr.state) : '', el = $('#followNote');
+  el.textContent = note; el.hidden = !note;
+}
+// 相手がタイムラインの表示範囲を送ってこないとき（自動の参加者や、スマホで別のタブを見ている人）は、相手の見ているところが
+// 見えるように自分のタイムラインを動かす（毎フレーム。拡大率は自分のまま）。端に寄るまでは動かさず、動かすときは滑らかに
+const REVEAL_EASE_MS = 160;
+const reveal = { at: 0, x: false, y: false };
+function followReveal(now){
+  const pr = collab.follow != null ? collab.presence.get(collab.follow) : null;
+  const dt = Math.min(100, now - reveal.at);
+  reveal.at = now;
+  if (!pr || pr.state.view || !tlShown() || TL.drag){ reveal.x = reveal.y = false; return; }
+  const s = pr.state, cur = s.cur && s.cur.a === 'tl' ? s.cur : null, t = cur ? cur.t : peerTime(pr);
+  if (typeof t !== 'number') return;
+  const b = tlBounds(), span = b.W / TL.pps, H = TL.H - TL_RULER, lh = laneH();
+  const k = settings.peerSmooth === false || a11y('reduceMotion') ? 1 : 1 - Math.exp(-dt / REVEAL_EASE_MS);
+  // 再生中の横位置は、自分の再生位置への追従（追従）に任せる
+  if (s.playing && TL.follow) reveal.x = false;
+  else if (t < TL.t0 + span * 0.06 || t > TL.t0 + span * 0.85) reveal.x = true;
+  if (cur && cur.id && TL.laneOf.has(cur.id)){
+    const y = peerCursorY(cur);
+    if (y < TL.scrollY + lh * 0.4 || y > TL.scrollY + H - lh) reveal.y = true;
+  }
+  if (!reveal.x && !reveal.y) return;
+  if (reveal.x){
+    const to = clamp(t - span * 0.35, -1, Math.max(-1, b.D - span));
+    TL.t0 += (to - TL.t0) * k;
+    if (Math.abs(to - TL.t0) * TL.pps < 0.5){ TL.t0 = to; reveal.x = false; }
+  }
+  if (reveal.y){
+    const to = clamp(cur ? peerCursorY(cur) - H / 2 : TL.scrollY, 0, Math.max(0, TL.contentH - H));
+    TL.scrollY += (to - TL.scrollY) * k;
+    if (Math.abs(to - TL.scrollY) < 0.5){ TL.scrollY = to; reveal.y = false; }
+  }
+  tlClampView();
 }
 // 追いかけている人の再生位置・速さ・タイムラインの表示に合わせる（その人の様子が届くたび）
 function followApply(){

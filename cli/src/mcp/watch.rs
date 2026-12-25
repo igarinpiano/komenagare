@@ -20,28 +20,43 @@ const SETTLE: Duration = Duration::from_millis(250);
 
 const NO_VIDEO: &str = "動画が開かれていません（open_video で開くか、komenagare mcp を --video 動画ファイル 付きで起動してください）";
 
-/// 「いましていること」を出しておく間
-struct Doing<'a>(&'a Agent);
+/// 道具が動いている間（終わったら、少しして「いましていること」を消す）
+pub(super) struct Doing<'a> {
+    agent: &'a Agent,
+    keep: Duration,
+}
 
 impl Drop for Doing<'_> {
     fn drop(&mut self) {
-        self.0.show(|st| {
-            if st.held.is_none() {
-                st.note.clear();
-            }
-        });
+        self.agent.settle_note(self.keep);
     }
 }
 
 impl Agent {
-    fn doing(&self, t: Option<f64>, note: &str) -> Doing<'_> {
-        self.show(|st| {
-            if let Some(t) = t {
-                st.t = t;
+    /// 道具がいましていることを見せる。見る時刻（from・times の初め）があれば、そこへ動く
+    pub(super) fn doing(&self, name: &str, args: &Value) -> Option<Doing<'_>> {
+        let note = tools::doing(name, args)?;
+        let waiting = name == "wait_for_events";
+        let at = time_arg(&args["from"])
+            .or_else(|| time_arg(&args["times"][0]))
+            .or_else(|| time_arg(&args["filter"]["from"]));
+        {
+            let st = self.0.st.lock().unwrap();
+            // 待っているだけなら、ほかにしていること・AI が書いたことの方を出しておく
+            if waiting && !(st.note.is_empty() && st.own_note.is_empty()) {
+                return None;
             }
-            st.note = note.into();
+        }
+        self.show(|st| {
+            st.say(note);
+            if let Some(t) = at {
+                st.point(t, None);
+            }
         });
-        Doing(self)
+        Some(Doing {
+            agent: self,
+            keep: if waiting { Duration::ZERO } else { NOTE_KEEP },
+        })
     }
 
     /// 時間のかかる仕事。1回の呼び出しで終わらなければ、途中であることを返す
@@ -126,15 +141,15 @@ impl Agent {
         let has_sel = !args["select"].is_null();
         self.show(|st| {
             if let Some(t) = t {
-                st.t = t;
-                let g = sel.first().map_or(1, |c| crate::render::lane_group(&c.cmd));
-                st.cur = Some(json!({ "a": "tl", "t": t, "y": { "g": g, "l": 0.5 } }));
+                st.point(t, sel.first());
             }
             if has_sel {
                 st.sel = sel.iter().map(|c| c.id.clone()).take(200).collect();
             }
             if let Some(n) = note {
-                st.note = n;
+                st.own_note = n;
+                // 前の道具の「していること」が残っていても、書いたことをすぐ出す
+                st.say("");
             }
         });
         let mut said = String::new();
@@ -248,7 +263,6 @@ impl Agent {
             }));
         }
         let items = comments.then(|| self.items());
-        let _doing = self.doing(times.first().copied(), "動画を見ています");
         let mut out = Reply::ok(String::new());
         let mut shown = vec![];
         let mut failed = String::new();
@@ -257,7 +271,7 @@ impl Agent {
                 Ok(data) => {
                     out.media.push(Attached::Jpeg(data));
                     shown.push(fmt_time(t));
-                    self.show(|st| st.t = t);
+                    self.show(|st| st.point(t, None));
                 }
                 Err(e) if out.media.is_empty() => return Err(format!("{e:#}")),
                 Err(e) => {
@@ -324,7 +338,6 @@ impl Agent {
         let items = (args["comments"].as_bool() == Some(true)).then(|| self.items());
         let with = items.is_some();
         let now = with.then(|| self.contents());
-        let _doing = self.doing(Some(from), "動画を見ています");
         let sh = self.0.clone();
         let r = self
             .long(
@@ -358,7 +371,6 @@ impl Agent {
 
     pub(super) async fn tool_audio(&self, args: &Value) -> Result<Reply, String> {
         let (from, to) = self.range(args)?;
-        let _doing = self.doing(Some(from), "音を聞いています");
         let path = self
             .0
             .media
@@ -394,7 +406,6 @@ impl Agent {
         if end.is_some_and(|e| e <= from) {
             return Err("範囲は from < to にしてください".into());
         }
-        let _doing = self.doing(None, "動画を調べています");
         let sh = self.0.clone();
         let r = self
             .long(
@@ -422,7 +433,6 @@ impl Agent {
         );
         let query = args["query"].as_str().unwrap_or("").to_lowercase();
         let limit = args["limit"].as_u64().unwrap_or(300).clamp(1, 5000) as usize;
-        let _doing = self.doing(None, "セリフを読んでいます");
         let sh = self.0.clone();
         let r = self
             .long(

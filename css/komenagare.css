@@ -149,6 +149,8 @@ svg.i{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-widt
 .follow-bar[hidden]{display:none}
 .follow-bar .dot{width:8px;height:8px;border-radius:50%;background:var(--peer);flex:none}
 .follow-bar button{padding:2px 10px;font-size:12px}
+.follow-bar .follow-note{min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--peer)}
+.follow-bar .follow-note[hidden]{display:none}
 .player.following{border-color:var(--peer);box-shadow:0 0 0 1px var(--peer)}
 .row.peer-sel{box-shadow:inset 4px 0 0 var(--peer);background:color-mix(in srgb, var(--peer) 14%, transparent)}
 .peer-row{display:flex;align-items:center;gap:10px;padding:8px 4px;border-top:1px solid var(--line)}

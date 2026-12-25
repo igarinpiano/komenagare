@@ -14,6 +14,8 @@ pub const INSTRUCTIONS: &str = "\
 1. status で様子（だれが何を選んでいるか・動画が開いているか）を見る。list_comments で今のコメントを読む。
 2. 動画の中身は get_frames（コマの画像）・get_transcript（セリフ）・analyze_video（場面の切り替わり・音量・無音）で知る。
 3. add_comments・update_comments・delete_comments で直す。たくさんを同じように直すなら bulk_edit（先に dry_run で確かめる）。
+   あなたの動きは、名前付きのカーソルでほかの参加者に見えていて、「追いかける」にしている人の画面はあなたの見ているところへ動く。\
+これから何をするか・何を考えているかを look の note で短く書いておくと、見ている人がわかりやすい。
 4. 直したら、返事の「注意」を読み、get_frames の comments: true で見た目を確かめる。全体は check_comments で。
 5. 間違えたら undo。ほかの人の変更を取り消すなら history と revert_changes（頼まれたときだけ）。
 
@@ -111,7 +113,7 @@ fn build() -> Vec<Value> {
                 "t": time,
                 "select": list("選ぶコメントの id（空の配列で選択を外す）"),
                 "call": flag("「ここ見て」を送る（多用しない）"),
-                "note": text("参加者の一覧に出す、いましていることの短い説明") } })),
+                "note": text("いましていること・考えていることの短い説明。カーソルの横と参加者の一覧に、次に変えるまで出る（空文字で消す）") } })),
         tool("wait_for_events", "出来事を待つ", Read,
             "ほかの参加者の変更（change）・コメントを選んだ（select）・「ここ見て」（call）・出入り（joined / left）・衝突（conflicts）・一時停止と再開（paused / resumed）を待って返す。前に呼んだあとに起きたものが溜まっていれば、すぐ返す。接続が切れていた間の変更には while_disconnected が付く",
             json!({ "props": {
@@ -253,6 +255,32 @@ fn build() -> Vec<Value> {
     ]
 }
 
+/// 道具が動いている間に見せる「いましていること」。None は、変更しながら自分で書くもの（act）と、見せるまでもないもの
+pub fn doing(name: &str, args: &Value) -> Option<&'static str> {
+    let on = |k: &str| args[k].as_bool() == Some(true);
+    Some(match name {
+        "wait_for_events" => "みんなの動きを待っています",
+        "open_video" => "動画を開いています",
+        "get_frames" | "get_clip" if on("comments") => "見た目を確かめています",
+        "get_frames" | "get_clip" => "動画を見ています",
+        "get_audio" => "音を聞いています",
+        "analyze_video" => "動画を調べています",
+        "get_transcript" => "セリフを読んでいます",
+        "export_video" => "動画を書き出しています",
+        "list_comments" => "コメントを読んでいます",
+        "check_comments" => "コメントを確かめています",
+        "bulk_edit" if on("dry_run") => "まとめて直す前に試しています",
+        "import_comments" => "コメントのファイルを読んでいます",
+        "export_comments" => "コメントを書き出しています",
+        "history" => "変更履歴を見ています",
+        "revert_changes" => "取り消す変更を調べています",
+        "list_conflicts" => "衝突を見ています",
+        "list_snapshots" | "show_snapshot" => "前の状態を見ています",
+        "restore_snapshot" => "前の状態に戻しています",
+        _ => return None,
+    })
+}
+
 pub fn find(name: &str) -> Option<&'static Value> {
     tools().iter().find(|t| t["name"] == name)
 }
@@ -320,6 +348,36 @@ mod tests {
         assert_eq!(hint("list_comments")["readOnlyHint"], json!(true));
         assert_eq!(hint("delete_comments")["destructiveHint"], json!(true));
         assert_eq!(hint("add_comments")["destructiveHint"], json!(false));
+    }
+
+    /// 道具を足したら、見ている人に何をしているか分かるようにする
+    #[test]
+    fn every_tool_shows_what_it_does() {
+        // 変更しながら自分で書くもの（act）と、見せるまでもないもの
+        let own = [
+            "status",
+            "look",
+            "add_comments",
+            "update_comments",
+            "delete_comments",
+            "bulk_edit",
+            "undo",
+            "redo",
+            "resolve_conflicts",
+            "list_projects",
+            "switch_project",
+        ];
+        for t in tools() {
+            let name = t["name"].as_str().unwrap();
+            let shown = doing(name, &json!({})).is_some();
+            assert!(shown != own.contains(&name), "{name}");
+        }
+        let preview = json!({ "comments": true });
+        assert_ne!(
+            doing("get_frames", &preview),
+            doing("get_frames", &json!({}))
+        );
+        assert!(doing("bulk_edit", &json!({ "dry_run": true })).is_some());
     }
 
     #[test]

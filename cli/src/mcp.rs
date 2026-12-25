@@ -72,6 +72,8 @@ const CHUNK_OPS: usize = 2000;
 const CHUNK_BYTES: usize = 2 << 20;
 /// 元に戻せる操作の数（画面と同じ）
 const UNDO_KEEP: usize = 100;
+/// 道具が終わってから「いましていること」を残しておく時間（すぐ終わる道具でも、見ている人が読めるように）
+const NOTE_KEEP: Duration = Duration::from_millis(2500);
 /// 1つの出来事に並べるコメントの数（多すぎる変更で返事を埋めないように）
 const EVENT_ITEMS: usize = 30;
 
@@ -305,7 +307,11 @@ struct State {
     t: f64,
     sel: Vec<String>,
     cur: Option<Value>,
+    /// 道具がいましていること（終わって少ししたら消える）と、その番号（後から始めたものを消さないように）
     note: String,
+    note_seq: u64,
+    /// AI が look で書いた、していること・考えていること（次に変えるまで出しておく。道具が動いている間は道具の方を出す）
+    own_note: String,
 }
 
 /// 送るもの・つなぎ直しの指示
@@ -418,10 +424,28 @@ impl State {
         }
         self.events.push_back(v);
     }
+    /// 見ているところを動かす。コメントを指すときは id も配り、画面ではそのコメントの段にカーソルが出る
+    fn point(&mut self, t: f64, at: Option<&Comment>) {
+        self.t = t;
+        self.cur = Some(match at {
+            Some(c) => json!({ "a": "tl", "t": t, "id": c.id,
+                "y": { "g": crate::render::lane_group(&c.cmd), "l": 0.5 } }),
+            None => json!({ "a": "tl", "t": t, "y": null }),
+        });
+    }
+    fn say(&mut self, note: impl Into<String>) {
+        self.note = note.into();
+        self.note_seq += 1;
+    }
     fn presence_msg(&self, video: Option<f64>) -> String {
+        let note = match (&self.held, self.note.is_empty()) {
+            (Some(_), _) => "一時停止中",
+            (None, true) => &self.own_note,
+            (None, false) => &self.note,
+        };
         json!({ "type": "presence", "state": {
             "t": self.t, "playing": false, "rate": 1, "sel": self.sel, "view": null, "cur": self.cur,
-            "video": video.map(|d| json!({ "d": d })), "note": self.note,
+            "video": video.map(|d| json!({ "d": d })), "note": note,
         } })
         .to_string()
     }
@@ -752,11 +776,6 @@ fn update_held(st: &mut State) -> bool {
         None => st.event(json!({ "kind": "resumed" })),
     }
     st.held = held;
-    st.note = if st.held.is_some() {
-        "一時停止中".into()
-    } else {
-        String::new()
-    };
     true
 }
 
@@ -1135,6 +1154,31 @@ impl Agent {
         self.0.send_presence();
     }
 
+    /// 「いましていること」を、keep だけ待ってから消す（その間に次のことを始めていたら、そのまま）
+    fn settle_note(&self, keep: Duration) {
+        let seq = self.0.st.lock().unwrap().note_seq;
+        let clear = move |sh: &Shared| {
+            {
+                let mut st = sh.st.lock().unwrap();
+                if st.note_seq != seq || st.note.is_empty() {
+                    return;
+                }
+                st.note.clear();
+            }
+            sh.send_presence();
+        };
+        let sh = self.0.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) if !keep.is_zero() => {
+                rt.spawn(async move {
+                    tokio::time::sleep(keep).await;
+                    clear(&sh);
+                });
+            }
+            _ => clear(&sh),
+        }
+    }
+
     /// 変更セットを送って、ホストの返事（ack）を待つ
     async fn commit(&self, ops: Vec<Op>) -> Result<Committed, String> {
         self.ready(READY_WAIT).await?;
@@ -1273,9 +1317,8 @@ impl Agent {
             let at = &group[0].0;
             let ids = || group.iter().map(|(c, _)| c.id.clone()).take(200).collect();
             self.show(|st| {
-                st.t = at.t;
-                st.cur = Some(json!({ "a": "tl", "t": at.t, "y": { "g": crate::render::lane_group(&at.cmd), "l": 0.5 } }));
-                st.note = format!("{what} {}/{n}", r.done + group.len());
+                st.point(at.t, Some(at));
+                st.say(format!("{what} {}/{n}", r.done + group.len()));
                 if !select {
                     st.sel = ids();
                 }
@@ -1381,6 +1424,8 @@ impl Agent {
                 None => return Reply::err("ホストにつながっていません（つなぎ直しています）。しばらくしてからやり直してください"),
             }
         }
+        // 読む・調べる道具でも、何をしているか・どこを見ているかを、ほかの参加者に見せる
+        let _doing = self.doing(name, args);
         let r = match name {
             "status" => Ok(self.tool_status()),
             "look" => self.tool_look(args).await,
@@ -1454,7 +1499,7 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// act が動いている間（終わったら「いましていること」を消し、入った変更を「元に戻す」に積む）
+/// act が動いている間（終わったら「いましていること」を片づけ、入った変更を「元に戻す」に積む）
 struct Acting<'a> {
     agent: &'a Agent,
     undo: Option<&'a str>,
@@ -1463,16 +1508,11 @@ struct Acting<'a> {
 
 impl Drop for Acting<'_> {
     fn drop(&mut self) {
-        {
-            let mut st = self.agent.0.st.lock().unwrap();
-            if st.held.is_none() {
-                st.note.clear();
-            }
-            if let Some(label) = self.undo {
-                st.push_undo(label, std::mem::take(&mut self.ops));
-            }
+        if let Some(label) = self.undo {
+            let ops = std::mem::take(&mut self.ops);
+            self.agent.0.st.lock().unwrap().push_undo(label, ops);
         }
-        self.agent.0.send_presence();
+        self.agent.settle_note(NOTE_KEEP);
     }
 }
 
