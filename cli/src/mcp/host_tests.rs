@@ -54,6 +54,15 @@ impl Host {
     }
     /// つなぎ始めるだけ（中身が届くのは待たない）
     async fn connect(&self, addr: std::net::SocketAddr, name: &str, code: Option<String>) -> Agent {
+        self.connect_as(addr, name, code, true).await
+    }
+    async fn connect_as(
+        &self,
+        addr: std::net::SocketAddr,
+        name: &str,
+        code: Option<String>,
+        instant: bool,
+    ) -> Agent {
         Agent::connect(Connect {
             url: format!("http://{addr}/?k=key"),
             name: name.into(),
@@ -64,7 +73,7 @@ impl Host {
                 dir: Some(self.tmp.path().join("media")),
                 ..Default::default()
             },
-            instant: true,
+            instant,
             any_path: true,
             state_dir: Some(self.tmp.path().join("agents")),
         })
@@ -466,6 +475,36 @@ async fn sees_what_people_do() {
     assert_eq!(e[0]["selected"][0]["text"], "一");
     drop(p);
     assert_eq!(wait(json!(["left"])).await[0]["name"], "はなこ");
+}
+
+/// 見ている人がいるときだけ、読める速さで書く
+#[tokio::test]
+async fn writes_slowly_only_for_people() {
+    let host = Host::start(&["p"], false).await;
+    let a = host.connect_as(host.addr, "A", None, false).await;
+    a.ready(Duration::from_secs(10)).await.unwrap();
+    let _other = host.agent("B").await;
+    let add = || {
+        let a = a.clone();
+        async move {
+            let c = json!({ "comments": [{ "t": 1, "text": "一" }, { "t": 2, "text": "二" }] });
+            let start = Instant::now();
+            ok(&a, "add_comments", c).await;
+            start.elapsed()
+        }
+    };
+    // ほかにいるのが自動の参加者だけなら待たない
+    assert!(add().await < Duration::from_millis(900));
+    let _p = Peer::join(&host.human(), json!({ "name": "はなこ" })).await;
+    a.wait_for(Duration::from_secs(5), |st| {
+        st.peers.iter().any(|p| !p.agent).then_some(())
+    })
+    .await
+    .unwrap();
+    assert!(add().await > Duration::from_millis(1500));
+    let start = Instant::now();
+    ok(&a, "undo", json!({})).await;
+    assert!(start.elapsed() < Duration::from_millis(1700));
 }
 
 /// つないだ直後に届くものは、いつも全体（snapshot）が先（ほかの人の変更が先だと、snapshot で消えてずれる）
@@ -947,7 +986,7 @@ async fn watches_and_exports_the_video() {
     fails(&a, "get_frames", json!({ "from": 60 })).await;
 
     let v: Value = serde_json::from_str(&ok(&a, "analyze_video", json!({})).await).unwrap();
-    let cut = v["scene_changes"][0].as_f64().unwrap();
+    let cut = v["scene_changes"][0]["t"].as_f64().unwrap();
     assert!((cut - 2.0).abs() < 0.2, "{v}");
     let quiet = &v["silences"][0];
     assert!(

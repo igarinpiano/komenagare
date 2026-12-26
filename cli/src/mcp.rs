@@ -55,8 +55,10 @@ pub use rpc::{parse_addr, serve_http, serve_stdio, HttpOptions};
 const READY_WAIT: Duration = Duration::from_secs(45);
 /// 変更を送ってから ack を待つ時間
 const ACK_WAIT: Duration = Duration::from_secs(30);
-/// 1回の道具で動きを見せるのにかける時間の目安（件数が多いときは、まとめて送って収める）
-const ACT_BUDGET_MS: u64 = 8000;
+/// 1回の道具で動きを見せるのにかける時間の目安と、1つのまとまりにかける時間の上限（件数が多いときは、まとめて送って収める）。
+/// 足す・変えるときは、見ている人が本文を読めるようにゆっくり（クライアントが見切る 60 秒ほどには届かないように）
+const ACT_READ_MS: (u64, u64) = (20_000, 900);
+const ACT_BUDGET_MS: (u64, u64) = (8000, 700);
 /// 動きを見せるときの、1回に送るまとまりの数の上限
 const ACT_STEPS: usize = 40;
 /// 覚えておく出来事（ほかの人の変更・「ここ見て」など）の数
@@ -1190,6 +1192,12 @@ impl Agent {
         }
     }
 
+    /// 見ている人（自動でない参加者）がいるか。いなければ、動きを見せるために待たない
+    fn watched(&self) -> bool {
+        let st = self.0.st.lock().unwrap();
+        st.peers.iter().any(|p| !p.agent && p.id != st.me)
+    }
+
     async fn pause(&self, ms: u64) {
         if !self.0.instant && ms > 0 {
             tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -1354,14 +1362,18 @@ impl Agent {
         report: &Reporter,
     ) -> Acted {
         let n = items.len();
-        let (chunk, wait) = if self.0.instant {
+        let (chunk, wait) = if self.0.instant || !self.watched() {
             (n.max(1), 0)
         } else {
+            // 元に戻す（undo が None）・消すときは、読むものが無いので速く
+            let (budget, max) = if undo.is_some() && select {
+                ACT_READ_MS
+            } else {
+                ACT_BUDGET_MS
+            };
             let chunk = n.div_ceil(ACT_STEPS).max(1);
-            (
-                chunk,
-                (ACT_BUDGET_MS / n.div_ceil(chunk).max(1) as u64).clamp(140, 700),
-            )
+            let steps = n.div_ceil(chunk).max(1) as u64;
+            (chunk, (budget / steps).clamp(140, max))
         };
         // 途中で取り消されても、入った分は元に戻せるようにする
         let mut acting = Acting {
@@ -1385,7 +1397,13 @@ impl Agent {
                     st.sel = ids();
                 }
             });
-            self.pause(wait * 6 / 10).await;
+            // カーソルが着いたら書き、書いたあとの方を長く見せる（消すときは、消すものを先に見せる）
+            let before = if select {
+                wait * 35 / 100
+            } else {
+                wait * 6 / 10
+            };
+            self.pause(before).await;
             match self
                 .commit(group.iter().map(|(_, op)| op.clone()).collect())
                 .await
@@ -1402,7 +1420,7 @@ impl Agent {
             r.done += group.len();
             report.report(r.done as f64, n as f64, what);
             self.show(|st| st.sel = if select { ids() } else { vec![] });
-            self.pause(wait * 4 / 10).await;
+            self.pause(wait - before).await;
         }
         drop(acting);
         r
