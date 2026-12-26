@@ -5971,7 +5971,7 @@ function presenceFrame(){
   if (moving) TL.dirty = true;
   const changed = presence.dirty;
   if (changed || moving){ presence.dirty = false; seekMarks(); stageCursors(); }
-  if (changed){ listMarkPeers(); followNoteUI(); }
+  if (changed){ listMarkPeers(); followNoteUI(); followList(); }
   if ($('#peersDlg').open && (changed || performance.now() - presence.dlgAt > 300)) peersUpdate();
 }
 // box の子要素を n 個にそろえて返す
@@ -6336,6 +6336,21 @@ function followReveal(now){
     if (Math.abs(to - TL.scrollY) < 0.5){ TL.scrollY = to; reveal.y = false; }
   }
   tlClampView();
+}
+// 追いかけている間は、相手が選んでいるコメント（無ければ相手の再生位置のコメント）の行が見えるように、コメントリストを動かす
+// （ふだんの自動スクロールは再生中だけ。止めたまま動き回る人や AI を追いかけると、リストが動かないので）
+let followRow = '';
+function followList(){
+  const pr = collab.follow != null ? collab.presence.get(collab.follow) : null;
+  if (!pr){ followRow = ''; return; }
+  if (pr.state.playing || !$('#autoScroll').checked || listHover || !listItems.length) return;
+  const sel = (pr.state.sel || []).map(id => listIndex.get(id)).filter(i => i != null), t = peerTime(pr);
+  const idx = sel.length ? Math.min(...sel) : typeof t === 'number' ? listIdxAt(t) : -1;
+  // 同じ行のままなら動かさない（相手が選んでいる間に自分でスクロールしたら、そのままにする）
+  const key = idx < 0 ? '' : `${listItems[idx].id}|${listItems.length}`;
+  if (!key || key === followRow) return;
+  followRow = key;
+  listScrollTo(idx, 0.45, false);
 }
 // 追いかけている人の再生位置・速さ・タイムラインの表示に合わせる（その人の様子が届くたび）
 function followApply(){

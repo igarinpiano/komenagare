@@ -17,11 +17,12 @@
 //!   history.rs  元に戻す・変更履歴・衝突・タイムマシン・プロジェクトの切り替え
 //!   watch.rs    様子・出来事・動画（見る・聞く・書き出す）
 //!   media.rs    ffmpeg と文字起こし
+//!   scenes.rs   場面の切り替わりを見つける
 //!   jobs.rs     時間のかかる仕事を、1回の呼び出しの時間を超えて続ける
 //!   manual.rs   手動と台本
 //!
-//! 動きの見せ方: 道具は「カーソルを動かす → 変更を送る → 選ぶ」を少しずつ間を空けて行い、
-//! ブラウザはその間をなめらかにつなぐ（js/app.js の peerEase）。--instant で間を空けない。
+//! 動きの見せ方: 道具は、見ているところ・選んでいるもの・していることを配りながら動く。見ている人のために待つことはしない
+//! （AI の仕事は速いほどよい）。ブラウザは、届いた位置へなめらかに寄せて見せる（js/app.js の peerEase）。
 //!
 //! 一時停止: 管理者が画面から止めると（hold）、ホストはこの参加者の変更を受け付けなくなる。
 //! 書き込む道具は再開を待ち、待ちきれなければ「一時停止中」と返す（読む道具は使える）。
@@ -45,6 +46,7 @@ mod jobs;
 mod manual;
 pub mod media;
 mod rpc;
+mod scenes;
 mod tools;
 mod watch;
 
@@ -55,10 +57,6 @@ pub use rpc::{parse_addr, serve_http, serve_stdio, HttpOptions};
 const READY_WAIT: Duration = Duration::from_secs(45);
 /// 変更を送ってから ack を待つ時間
 const ACK_WAIT: Duration = Duration::from_secs(30);
-/// 1回の道具で動きを見せるのにかける時間の目安（件数が多いときは、まとめて送って収める）
-const ACT_BUDGET_MS: u64 = 8000;
-/// 動きを見せるときの、1回に送るまとまりの数の上限
-const ACT_STEPS: usize = 40;
 /// 覚えておく出来事（ほかの人の変更・「ここ見て」など）の数
 const EVENTS_KEEP: usize = 500;
 /// 1回の道具で扱うコメントの数の上限（ホストは 1 つの変更セットに 1 万 op まで）
@@ -353,8 +351,6 @@ struct Shared {
     out: mpsc::UnboundedSender<Out>,
     notify: Notify,
     name: String,
-    /// 動きを見せる間を空けない
-    instant: bool,
     media: Media,
     jobs: Jobs,
     /// AI が渡したパスのファイルを、置き場所（--media-dir）の外でも開いてよいか（HTTP では開かせない）
@@ -1029,7 +1025,6 @@ pub struct Connect {
     pub project: Option<String>,
     pub video: Option<PathBuf>,
     pub media: media::Options,
-    pub instant: bool,
     /// AI が渡したパスのファイルを、置き場所の外でも開いてよいか
     pub any_path: bool,
     /// ログインなどの控えの置き場所（agents_dir）
@@ -1134,7 +1129,6 @@ impl Agent {
             out,
             notify: Notify::new(),
             name,
-            instant: c.instant,
             media: Media::new(c.media, video),
             jobs: Jobs::default(),
             any_path: c.any_path,
@@ -1187,12 +1181,6 @@ impl Agent {
                     None => "ホストにつながっていません（つなぎ直しています）。しばらくしてからやり直してください".into(),
                 })
             }
-        }
-    }
-
-    async fn pause(&self, ms: u64) {
-        if !self.0.instant && ms > 0 {
-            tokio::time::sleep(Duration::from_millis(ms)).await;
         }
     }
 
@@ -1343,7 +1331,7 @@ impl Agent {
         })
     }
 
-    /// 1件ずつ（多ければまとめて）カーソルを動かしながら送る。items は（見せる位置のコメント、op）。
+    /// 触るところと件数を見せながら、まとめて送る（ホストの上限を超える分は分ける）。items は（見せる位置のコメント、op）。
     /// undo に名前を渡すと、入った変更を「元に戻す」に積む
     async fn act(
         &self,
@@ -1354,15 +1342,6 @@ impl Agent {
         report: &Reporter,
     ) -> Acted {
         let n = items.len();
-        let (chunk, wait) = if self.0.instant {
-            (n.max(1), 0)
-        } else {
-            let chunk = n.div_ceil(ACT_STEPS).max(1);
-            (
-                chunk,
-                (ACT_BUDGET_MS / n.div_ceil(chunk).max(1) as u64).clamp(140, 700),
-            )
-        };
         // 途中で取り消されても、入った分は元に戻せるようにする
         let mut acting = Acting {
             agent: self,
@@ -1370,7 +1349,7 @@ impl Agent {
             ops: vec![],
         };
         let mut r = Acted::default();
-        for group in chunks(&items, chunk.min(CHUNK_OPS)) {
+        for group in chunks(&items, CHUNK_OPS) {
             if let Err(e) = self.ready(READY_WAIT).await {
                 r.stopped = Some(e);
                 break;
@@ -1385,7 +1364,6 @@ impl Agent {
                     st.sel = ids();
                 }
             });
-            self.pause(wait * 6 / 10).await;
             match self
                 .commit(group.iter().map(|(_, op)| op.clone()).collect())
                 .await
@@ -1402,7 +1380,6 @@ impl Agent {
             r.done += group.len();
             report.report(r.done as f64, n as f64, what);
             self.show(|st| st.sel = if select { ids() } else { vec![] });
-            self.pause(wait * 4 / 10).await;
         }
         drop(acting);
         r
@@ -1623,7 +1600,6 @@ mod tests {
             out,
             notify: Notify::new(),
             name: "AI".into(),
-            instant: true,
             media: Media::new(media::Options::default(), None),
             jobs: Jobs::default(),
             any_path: false,

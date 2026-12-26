@@ -8,6 +8,7 @@
 //!   コメントを焼き込んだ動画の書き出し
 
 use super::jobs::Progress;
+use super::scenes;
 use super::{fmt_time, round2};
 use crate::files::Item;
 use crate::render::{self, AssOptions, PrivateTempDir};
@@ -23,6 +24,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 const WIDE: f64 = 16.0 / 9.0;
 /// 無音とみなす音量（dB）
 const SILENCE_DB: f64 = -50.0;
+/// 返す場面の切り替わりの数の上限
+const SCENES_MAX: usize = 200;
 /// 音量を測る間隔（秒）
 const LOUDNESS_STEP: f64 = 0.5;
 
@@ -167,6 +170,15 @@ pub struct Media {
 
 /// ffmpeg を動かして標準出力を返す。progress を渡すと、出力の時刻（total 秒のうち）を知らせる
 async fn run(cmd: std::process::Command, progress: Option<(&Progress, f64)>) -> Result<Vec<u8>> {
+    run_to(cmd, progress, None).await
+}
+
+/// to があれば、出力はためずにそこへ流す
+async fn run_to(
+    cmd: std::process::Command,
+    progress: Option<(&Progress, f64)>,
+    to: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+) -> Result<Vec<u8>> {
     let mut cmd = tokio::process::Command::from(cmd);
     let mut child = cmd
         .stdin(Stdio::null())
@@ -195,7 +207,21 @@ async fn run(cmd: std::process::Command, progress: Option<(&Progress, f64)>) -> 
         }
         last
     };
-    let (read, last) = tokio::join!(stdout.read_to_end(&mut out), read_err);
+    // 受け取る側が先にやめたら、stdout を閉じて ffmpeg を終わらせる
+    let buf = &mut out;
+    let read_out = async move {
+        let Some(to) = to else {
+            stdout.read_to_end(buf).await?;
+            return std::io::Result::Ok(());
+        };
+        loop {
+            let mut b = Vec::with_capacity(64 * 1024);
+            if stdout.read_buf(&mut b).await? == 0 || to.send(b).await.is_err() {
+                return Ok(());
+            }
+        }
+    };
+    let (read, last) = tokio::join!(read_out, read_err);
     read?;
     if !child.wait().await?.success() {
         bail!("ffmpeg が失敗しました: {}", last.trim());
@@ -221,7 +247,9 @@ fn args(list: &[&(dyn AsRef<std::ffi::OsStr> + Sync)]) -> Vec<OsString> {
 }
 
 impl Media {
-    pub fn new(opts: Options, video: Option<Video>) -> Media {
+    pub fn new(mut opts: Options, video: Option<Video>) -> Media {
+        // 置き場所は AI に返すので、どこで起動しても分かる絶対パスにする
+        opts.dir = opts.dir.map(|d| std::path::absolute(&d).unwrap_or(d));
         Media {
             transcript: Mutex::new(opts.transcript.clone()),
             opts,
@@ -441,7 +469,22 @@ impl Media {
             if v.size.is_none() {
                 return Ok(vec![]);
             }
-            let out = run(
+            // 小さな白黒のコマを受け取りながら調べる（長い動画でも、全部のコマは持たない）
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+            let found = tokio::task::spawn_blocking(move || {
+                let mut d = scenes::Detector::default();
+                while let Some(b) = rx.blocking_recv() {
+                    d.push(&b);
+                }
+                d.finish()
+            });
+            let vf = format!(
+                "fps={},scale={}:{}:flags=area,format=gray",
+                scenes::FPS,
+                scenes::W,
+                scenes::H
+            );
+            run_to(
                 ffmpeg(args(&[
                     &"-progress",
                     &"pipe:2",
@@ -455,26 +498,23 @@ impl Media {
                     &"0:v:0",
                     &"-an",
                     &"-vf",
-                    &"scale=320:-2,scdet=threshold=10,metadata=mode=print:key=lavfi.scd.time:file=-",
+                    &vf,
                     &"-f",
-                    &"null",
-                    &"-",
+                    &"rawvideo",
+                    &"pipe:1",
                 ])),
                 Some((progress, len)),
+                Some(tx),
             )
             .await?;
-            anyhow::Ok(
-                String::from_utf8_lossy(&out)
-                    .lines()
-                    .filter_map(|l| {
-                        l.strip_prefix("lavfi.scd.time=")?
-                            .trim()
-                            .parse::<f64>()
-                            .ok()
-                    })
-                    .map(|t| round2(t + from))
-                    .collect::<Vec<f64>>(),
-            )
+            let mut list = found.await?;
+            // 多すぎれば、大きく変わったものから
+            if list.len() > SCENES_MAX {
+                list.sort_by(|a, b| b.area.total_cmp(&a.area));
+                list.truncate(SCENES_MAX);
+                list.sort_by(|a, b| a.t.total_cmp(&b.t));
+            }
+            anyhow::Ok(list)
         };
         let levels = async {
             if !v.audio {
@@ -493,13 +533,22 @@ impl Media {
                 None,
             )
             .await?;
-            anyhow::Ok(read_levels(&String::from_utf8_lossy(&out), from))
+            // 完全な無音は -inf
+            let list = read_series(&String::from_utf8_lossy(&out), "RMS_level=", from);
+            anyhow::Ok(
+                list.into_iter()
+                    .map(|(t, db)| (t, db.max(-100.0)))
+                    .collect(),
+            )
         };
         let (scenes, levels) = tokio::try_join!(scenes, levels)?;
         let mut r = v.describe();
         r["from"] = json!(from);
         r["to"] = json!(round2(from + len));
-        r["scene_changes"] = json!(scenes);
+        r["scene_changes"] = scenes
+            .iter()
+            .map(|s| json!({ "t": round2(s.t + from), "area": (s.area as f64 * 1000.0).round() / 10.0 }))
+            .collect();
         if v.audio {
             r["silences"] = json!(silences(&levels));
             r["loudest"] = json!(loudest(&levels));
@@ -698,17 +747,17 @@ fn fingerprint(video: &Path, model: &Path, lang: &str) -> String {
     d.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-/// ametadata の出力（「frame:0 pts:0 pts_time:0」と「キー=値」が交互）から（時刻, dB）を読む
-fn read_levels(text: &str, from: f64) -> Vec<(f64, f64)> {
+/// metadata / ametadata の出力（「frame:0 pts:0 pts_time:0」と「キー=値」が交互）から、key の（時刻, 値）を読む
+fn read_series(text: &str, key: &str, from: f64) -> Vec<(f64, f64)> {
     let mut t = 0.0;
     let mut out = vec![];
     for l in text.lines() {
         if let Some((_, p)) = l.split_once("pts_time:") {
             t = p.trim().parse().unwrap_or(t);
-        } else if let Some((_, v)) = l.split_once("RMS_level=") {
-            // 完全な無音は -inf
-            let db = v.trim().parse::<f64>().unwrap_or(f64::NEG_INFINITY);
-            out.push((round2(t + from), if db.is_finite() { db } else { -100.0 }));
+        } else if let Some((_, v)) = l.split_once(key) {
+            if let Some(v) = v.trim().parse::<f64>().ok().filter(|v| !v.is_nan()) {
+                out.push((round2(t + from), v));
+            }
         }
     }
     out
@@ -857,7 +906,10 @@ mod tests {
     #[test]
     fn finds_silence_and_peaks() {
         let text = "frame:0    pts:0       pts_time:0\nlavfi.astats.Overall.RMS_level=-20.5\nframe:1    pts:8000    pts_time:0.5\nlavfi.astats.Overall.RMS_level=-inf\nframe:2 pts:16000 pts_time:1\nlavfi.astats.Overall.RMS_level=-70\nframe:3 pts:24000 pts_time:1.5\nlavfi.astats.Overall.RMS_level=-10\n";
-        let l = read_levels(text, 10.0);
+        let l: Vec<(f64, f64)> = read_series(text, "RMS_level=", 10.0)
+            .into_iter()
+            .map(|(t, db)| (t, db.max(-100.0)))
+            .collect();
         assert_eq!(
             l,
             [(10.0, -20.5), (10.5, -100.0), (11.0, -70.0), (11.5, -10.0)]

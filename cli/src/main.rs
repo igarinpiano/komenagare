@@ -232,8 +232,8 @@ enum Cmd {
         /// コメントを重ねるときの明朝体（mincho）のフォント
         #[arg(long, default_value = render::DEFAULT_FONT_SERIF)]
         font_serif: String,
-        /// カーソルを動かして見せる間を空けずに、すぐ書き込む
-        #[arg(long)]
+        /// 何もしない（0.14.0〜0.15.0 にあった、見せるための間を空けないオプション。今はいつも待たないが、設定に書いてあっても動くように受け付ける）
+        #[arg(long, hide = true)]
         instant: bool,
         /// 標準入出力ではなく HTTP（Streamable HTTP）で待ち受ける。このパソコンでコマンドを起動できない AI から使う。
         /// ポートか「アドレス:ポート」。つなぐには、起動時に出る鍵が要る
@@ -437,7 +437,7 @@ async fn run_mcp(cmd: &Cmd) -> Result<()> {
         whisper_cli,
         font,
         font_serif,
-        instant,
+        instant: _,
         http,
         http_token,
         tunnel,
@@ -473,7 +473,6 @@ async fn run_mcp(cmd: &Cmd) -> Result<()> {
             whisper_lang: whisper_lang.clone(),
             whisper_cli: whisper_cli.clone(),
         },
-        instant: *instant,
         any_path: http.is_none(),
         state_dir: mcp::agents_dir(),
     })
