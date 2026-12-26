@@ -771,7 +771,23 @@ async fn time_machine_and_pause() {
         json!({ "filter": { "query": "一" }, "cmd_add": "red" }),
     )
     .await;
-    snaps(base.len() + 2).await;
+    // 書き込みが溜まっていると、いくつかの変更が1つのコミットにまとまる（git が遅いとき）。
+    // 数ではなく、一番新しいコミットに今の中身が入ったことで待つ
+    let mut latest = json!({});
+    for _ in 0..100 {
+        let newest = snaps(base.len() + 1).await[0]["commit"].clone();
+        let r = ok(&a, "show_snapshot", json!({ "commit": newest })).await;
+        latest = serde_json::from_str(&r).unwrap();
+        if ["added", "updated", "deleted"]
+            .iter()
+            .all(|k| latest[*k] == json!([]))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(latest["comments_then"], json!(2), "{latest}");
+    assert_eq!(latest["updated"], json!([]), "{latest}");
     let d: Value =
         serde_json::from_str(&ok(&a, "show_snapshot", json!({ "commit": commit })).await).unwrap();
     assert_eq!(
