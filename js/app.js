@@ -6114,41 +6114,41 @@ function tlDrawCursor(g, x, y, p, named = true){
 
 /* ---------- 自動の参加者（AI）がいましていること ----------
    ホストから届くのは種類と進み具合だけ（presence の act。cli/src/mcp/tools.rs の doing）。カーソルの横と「追いかけています」には
-   短い英単語（どの言語でも同じ。言葉ではなく印として出すので T で包まない）、参加者の一覧には説明を出す。
+   短い言葉（「コメント中… 3/20」。英語なら Commenting… 3/20）、参加者の一覧には説明を出す。
    AI が自分で書いたこと（say）は、その隣に出す */
 const AGENT_ACTS = {
-  think: ['Thinking…', () => T('考えています')],
-  glance: ['Looking around…', () => T('様子を見ています')],
-  look: ['Looking…', () => T('見るところを動かしています')],
-  call: ['Calling…', () => T('「ここ見て」を送っています')],
-  wait: ['Waiting…', () => T('みんなの動きを待っています')],
-  open: ['Opening…', () => T('動画を開いています')],
-  watch: ['Watching…', () => T('動画を見ています')],
-  preview: ['Previewing…', () => T('見た目を確かめています')],
-  listen: ['Listening…', () => T('音を聞いています')],
-  analyze: ['Analyzing…', () => T('動画を調べています')],
-  transcribe: ['Transcribing…', () => T('セリフを読んでいます')],
-  render: ['Rendering…', () => T('動画を書き出しています')],
-  read: ['Reading…', () => T('コメントを読んでいます')],
-  comment: ['Commenting…', () => T('コメントを追加しています')],
-  edit: ['Editing…', () => T('コメントを直しています')],
-  delete: ['Deleting…', () => T('コメントを消しています')],
-  copy: ['Duplicating…', () => T('コメントを複製しています')],
-  plan: ['Planning…', () => T('まとめて直す前に試しています')],
-  check: ['Checking…', () => T('コメントを確かめています')],
-  import: ['Importing…', () => T('コメントを読み込んでいます')],
-  export: ['Exporting…', () => T('コメントを書き出しています')],
-  undo: ['Undoing…', () => T('元に戻しています')],
-  redo: ['Redoing…', () => T('やり直しています')],
-  review: ['Reviewing…', () => T('変更履歴を見ています')],
-  revert: ['Reverting…', () => T('変更を取り消しています')],
-  resolve: ['Resolving…', () => T('衝突を片づけています')],
-  restore: ['Restoring…', () => T('前の状態に戻しています')],
-  switch: ['Switching…', () => T('プロジェクトを切り替えています')],
+  think: [() => T('考え中…'), () => T('考えています')],
+  glance: [() => T('様子を確認中…'), () => T('様子を見ています')],
+  look: [() => T('移動中…'), () => T('見るところを動かしています')],
+  call: [() => T('呼びかけ中…'), () => T('「ここ見て」を送っています')],
+  wait: [() => T('待機中…'), () => T('みんなの動きを待っています')],
+  open: [() => T('動画を準備中…'), () => T('動画を開いています')],
+  watch: [() => T('視聴中…'), () => T('動画を見ています')],
+  preview: [() => T('見た目を確認中…'), () => T('見た目を確かめています')],
+  listen: [() => T('試聴中…'), () => T('音を聞いています')],
+  analyze: [() => T('解析中…'), () => T('動画を調べています')],
+  transcribe: [() => T('文字起こし中…'), () => T('セリフを読んでいます')],
+  render: [() => T('動画を書き出し中…'), () => T('動画を書き出しています')],
+  read: [() => T('閲覧中…'), () => T('コメントを読んでいます')],
+  comment: [() => T('コメント中…'), () => T('コメントを追加しています')],
+  edit: [() => T('編集中…'), () => T('コメントを直しています')],
+  delete: [() => T('削除中…'), () => T('コメントを消しています')],
+  copy: [() => T('複製中…'), () => T('コメントを複製しています')],
+  plan: [() => T('検討中…'), () => T('まとめて直す前に試しています')],
+  check: [() => T('確認中…'), () => T('コメントを確かめています')],
+  import: [() => T('ファイルを読み込み中…'), () => T('コメントを読み込んでいます')],
+  export: [() => T('コメントを書き出し中…'), () => T('コメントを書き出しています')],
+  undo: [() => T('元に戻し中…'), () => T('元に戻しています')],
+  redo: [() => T('やり直し中…'), () => T('やり直しています')],
+  review: [() => T('履歴を確認中…'), () => T('変更履歴を見ています')],
+  revert: [() => T('取り消し中…'), () => T('変更を取り消しています')],
+  resolve: [() => T('衝突を解決中…'), () => T('衝突を片づけています')],
+  restore: [() => T('復元中…'), () => T('前の状態に戻しています')],
+  switch: [() => T('切り替え中…'), () => T('プロジェクトを切り替えています')],
 };
 const actCount = (a) => a.of ? ` ${a.n ?? 0}/${a.of}` : a.pct != null ? ` ${a.pct}%` : '';
-// カーソルの横に出す短い英単語（何もしていなければ空）
-const agentWord = (p, s) => !p || !p.agent ? '' : p.held ? 'Paused' : s.act ? AGENT_ACTS[s.act.k][0] + actCount(s.act) : '';
+// カーソルの横に出す短い言葉（何もしていなければ空）
+const agentWord = (p, s) => !p || !p.agent ? '' : p.held ? T('一時停止中') : s.act ? AGENT_ACTS[s.act.k][0]() + actCount(s.act) : '';
 // AI が自分で書いたこと（act を送らない前の版の komenagare mcp なら、その説明）
 const agentSay = (p, s) => !p || !p.agent || p.held ? '' : s.say || (s.act ? '' : s.note) || '';
 // 変わった文字だけを動かして文字を出す（lib/numeric-text-animation）。動きを減らす設定なら、そのまま置き換える
@@ -6183,7 +6183,8 @@ function tlAgentTags(items){
     agentStatusFill(el.lastChild, p, s);
     el.style.setProperty('--peer', peerColor(p));
     // 右端で切れそうなら、カーソルの左に出す（幅は文字の数から見積もる。測ると描くたびに重くなる）
-    const w = 24 + (name.length + agentWord(p, s).length) * 6 + Math.min(220, agentSay(p, s).length * 10);
+    const wide = (t) => [...t].reduce((n, c) => n + (c < '\u0100' ? 6 : 10), 0);
+    const w = 24 + wide(name + agentWord(p, s)) + Math.min(220, wide(agentSay(p, s)));
     el.style.transform = x + 8 + w > TL.W ? `translate(${(x - 3).toFixed(1)}px,${(y + 12).toFixed(1)}px) translateX(-100%)` : `translate(${(x + 8).toFixed(1)}px,${(y + 12).toFixed(1)}px)`;
   }
 }

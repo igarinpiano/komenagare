@@ -166,6 +166,12 @@ var I18N = (function (){
     '再開': 'Resume', '一時停止': 'Pause', 'この参加者の書き込みを再開します': 'Let this participant write again',
     'この参加者の書き込みを止めます（再開するまで、コメントを変えられなくなります）': 'Stop this participant from writing (it can’t change comments until resumed)',
     // 自動の参加者（AI）がいましていること（js/app.js の AGENT_ACTS）
+    '考え中…': 'Thinking…', '様子を確認中…': 'Looking around…', '移動中…': 'Looking…', '呼びかけ中…': 'Calling…', '待機中…': 'Waiting…',
+    '視聴中…': 'Watching…', '見た目を確認中…': 'Previewing…', '試聴中…': 'Listening…', '解析中…': 'Analyzing…', '文字起こし中…': 'Transcribing…',
+    '動画を書き出し中…': 'Rendering…', '閲覧中…': 'Reading…', 'コメント中…': 'Commenting…', '編集中…': 'Editing…', '削除中…': 'Deleting…',
+    '複製中…': 'Duplicating…', '検討中…': 'Planning…', '確認中…': 'Checking…', 'コメントを書き出し中…': 'Exporting…', '元に戻し中…': 'Undoing…',
+    'やり直し中…': 'Redoing…', '履歴を確認中…': 'Reviewing…', '取り消し中…': 'Reverting…', '衝突を解決中…': 'Resolving…', '復元中…': 'Restoring…',
+    '切り替え中…': 'Switching…', '動画を準備中…': 'Opening…', 'ファイルを読み込み中…': 'Importing…', '一時停止中': 'Paused',
     '考えています': 'Thinking', '様子を見ています': 'Looking around', '見るところを動かしています': 'Moving to look at something', '「ここ見て」を送っています': 'Calling everyone to look here',
     'みんなの動きを待っています': 'Waiting for someone to do something', '動画を開いています': 'Opening a video', '動画を見ています': 'Watching the video', '見た目を確かめています': 'Checking how it looks',
     '音を聞いています': 'Listening to the audio', '動画を調べています': 'Analyzing the video', 'セリフを読んでいます': 'Reading the dialogue', '動画を書き出しています': 'Exporting the video',
