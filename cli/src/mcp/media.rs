@@ -8,6 +8,7 @@
 //!   コメントを焼き込んだ動画の書き出し
 
 use super::jobs::Progress;
+use super::scenes;
 use super::{fmt_time, round2};
 use crate::files::Item;
 use crate::render::{self, AssOptions, PrivateTempDir};
@@ -23,13 +24,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 const WIDE: f64 = 16.0 / 9.0;
 /// 無音とみなす音量（dB）
 const SILENCE_DB: f64 = -50.0;
-/// 場面の切り替わりとみなす変化の量の下限と、前後（SCENE_NEAR コマ）のふだんの変化の何倍か。
-/// 決まった値だけで決めると、暗い会場の中の小さなスクリーンのように画面の一部だけが変わる動画では1つも見つからない
-const SCENE_MIN: f64 = 0.7;
-const SCENE_TIMES: f64 = 8.0;
-const SCENE_NEAR: usize = 50;
-/// 場面の切り替わりを調べるコマの細かさ（1 秒あたり）と、返す数の上限
-const SCENE_FPS: usize = 10;
+/// 返す場面の切り替わりの数の上限
 const SCENES_MAX: usize = 200;
 /// 音量を測る間隔（秒）
 const LOUDNESS_STEP: f64 = 0.5;
@@ -175,6 +170,15 @@ pub struct Media {
 
 /// ffmpeg を動かして標準出力を返す。progress を渡すと、出力の時刻（total 秒のうち）を知らせる
 async fn run(cmd: std::process::Command, progress: Option<(&Progress, f64)>) -> Result<Vec<u8>> {
+    run_to(cmd, progress, None).await
+}
+
+/// to があれば、出力はためずにそこへ流す
+async fn run_to(
+    cmd: std::process::Command,
+    progress: Option<(&Progress, f64)>,
+    to: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+) -> Result<Vec<u8>> {
     let mut cmd = tokio::process::Command::from(cmd);
     let mut child = cmd
         .stdin(Stdio::null())
@@ -203,7 +207,21 @@ async fn run(cmd: std::process::Command, progress: Option<(&Progress, f64)>) -> 
         }
         last
     };
-    let (read, last) = tokio::join!(stdout.read_to_end(&mut out), read_err);
+    // 受け取る側が先にやめたら、stdout を閉じて ffmpeg を終わらせる
+    let buf = &mut out;
+    let read_out = async move {
+        let Some(to) = to else {
+            stdout.read_to_end(buf).await?;
+            return std::io::Result::Ok(());
+        };
+        loop {
+            let mut b = Vec::with_capacity(64 * 1024);
+            if stdout.read_buf(&mut b).await? == 0 || to.send(b).await.is_err() {
+                return Ok(());
+            }
+        }
+    };
+    let (read, last) = tokio::join!(read_out, read_err);
     read?;
     if !child.wait().await?.success() {
         bail!("ffmpeg が失敗しました: {}", last.trim());
@@ -451,9 +469,22 @@ impl Media {
             if v.size.is_none() {
                 return Ok(vec![]);
             }
-            // 基準はこちらで決めるので、scdet には変化の量（score）だけを出させる
-            let vf = format!("fps={SCENE_FPS},scale=320:-2,scdet=threshold=100,metadata=mode=print:key=lavfi.scd.score:file=-");
-            let out = run(
+            // 小さな白黒のコマを受け取りながら調べる（長い動画でも、全部のコマは持たない）
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+            let found = tokio::task::spawn_blocking(move || {
+                let mut d = scenes::Detector::default();
+                while let Some(b) = rx.blocking_recv() {
+                    d.push(&b);
+                }
+                d.finish()
+            });
+            let vf = format!(
+                "fps={},scale={}:{}:flags=area,format=gray",
+                scenes::FPS,
+                scenes::W,
+                scenes::H
+            );
+            run_to(
                 ffmpeg(args(&[
                     &"-progress",
                     &"pipe:2",
@@ -469,14 +500,21 @@ impl Media {
                     &"-vf",
                     &vf,
                     &"-f",
-                    &"null",
-                    &"-",
+                    &"rawvideo",
+                    &"pipe:1",
                 ])),
                 Some((progress, len)),
+                Some(tx),
             )
             .await?;
-            let scores = read_series(&String::from_utf8_lossy(&out), "scd.score=", from);
-            anyhow::Ok(scene_changes(&scores))
+            let mut list = found.await?;
+            // 多すぎれば、大きく変わったものから
+            if list.len() > SCENES_MAX {
+                list.sort_by(|a, b| b.area.total_cmp(&a.area));
+                list.truncate(SCENES_MAX);
+                list.sort_by(|a, b| a.t.total_cmp(&b.t));
+            }
+            anyhow::Ok(list)
         };
         let levels = async {
             if !v.audio {
@@ -509,7 +547,7 @@ impl Media {
         r["to"] = json!(round2(from + len));
         r["scene_changes"] = scenes
             .iter()
-            .map(|(t, s)| json!({ "t": t, "score": (s * 10.0).round() / 10.0 }))
+            .map(|s| json!({ "t": round2(s.t + from), "area": (s.area as f64 * 1000.0).round() / 10.0 }))
             .collect();
         if v.audio {
             r["silences"] = json!(silences(&levels));
@@ -725,34 +763,6 @@ fn read_series(text: &str, key: &str, from: f64) -> Vec<(f64, f64)> {
     out
 }
 
-/// 場面の切り替わり（時刻と変化の量）。前後のふだんの変化（中央値）よりはっきり大きく、前後 1 秒で一番大きいところ。
-/// 多すぎれば、変化の大きいものから SCENES_MAX 個
-fn scene_changes(scores: &[(f64, f64)]) -> Vec<(f64, f64)> {
-    let around = |i: usize, n: usize| &scores[i.saturating_sub(n)..scores.len().min(i + n + 1)];
-    let mut out: Vec<(f64, f64)> = vec![];
-    // 初めのコマは比べる相手が無い
-    for (i, &(t, s)) in scores.iter().enumerate().skip(1) {
-        if s < SCENE_MIN
-            || around(i, SCENE_FPS)
-                .iter()
-                .any(|&(u, x)| x > s || (x == s && u < t))
-        {
-            continue;
-        }
-        let mut near: Vec<f64> = around(i, SCENE_NEAR).iter().map(|x| x.1).collect();
-        near.sort_by(f64::total_cmp);
-        if s >= near[near.len() / 2] * SCENE_TIMES {
-            out.push((t, s));
-        }
-    }
-    if out.len() > SCENES_MAX {
-        out.sort_by(|a, b| b.1.total_cmp(&a.1));
-        out.truncate(SCENES_MAX);
-        out.sort_by(|a, b| a.0.total_cmp(&b.0));
-    }
-    out
-}
-
 /// 無音の範囲（1 秒以上）
 fn silences(levels: &[(f64, f64)]) -> Vec<[f64; 2]> {
     let mut out: Vec<[f64; 2]> = vec![];
@@ -891,43 +901,6 @@ mod tests {
             ]
         );
         assert!(parse_srt("").is_empty());
-    }
-
-    /// 変化が小さい動画（暗い会場の中のスクリーンなど）でも、ふだんより目立つところを場面の切り替わりとする
-    #[test]
-    fn finds_scene_changes_by_contrast() {
-        // 0.1 秒ごと、base の変化が続く中に、ところどころ大きな変化がある
-        let series = |base: f64, peaks: &[(usize, f64)]| -> Vec<(f64, f64)> {
-            (0..600)
-                .map(|i| {
-                    let wobble = base * (1.0 + (i % 7) as f64 / 10.0);
-                    let peak = peaks.iter().find(|p| p.0 == i).map(|p| p.1);
-                    (i as f64 / 10.0, peak.unwrap_or(wobble))
-                })
-                .collect()
-        };
-        let at = |v: Vec<(f64, f64)>| -> Vec<f64> { v.iter().map(|x| x.0).collect() };
-        // 静かな動画の小さな変化。すぐ隣の少し小さい変化は、同じ切り替わりとして1つにまとめる
-        let quiet = series(
-            0.05,
-            &[(0, 9.0), (100, 0.9), (300, 5.7), (304, 2.0), (450, 0.4)],
-        );
-        assert_eq!(at(scene_changes(&quiet)), [10.0, 30.0]);
-        // ずっと動いている動画では、同じ大きさの変化は目立たない
-        let busy = series(3.0, &[(100, 5.7), (300, 60.0)]);
-        assert_eq!(at(scene_changes(&busy)), [30.0]);
-        assert!(scene_changes(&[]).is_empty() && scene_changes(&quiet[..1]).is_empty());
-        let many: Vec<(f64, f64)> = (0..9000)
-            .map(|i| {
-                (
-                    i as f64 / 10.0,
-                    if i % 30 == 15 { 1.0 + i as f64 } else { 0.01 },
-                )
-            })
-            .collect();
-        let v = scene_changes(&many);
-        assert!(v.len() == SCENES_MAX && v.windows(2).all(|w| w[0].0 < w[1].0));
-        assert!(v[0].0 > 200.0, "大きいものを残す: {:?}", v[0]);
     }
 
     #[test]

@@ -162,7 +162,6 @@ impl Agent {
                 .send(json!({ "type": "call", "state": { "t": st.t, "sel": st.sel } }).to_string());
             said = "。ほかの参加者に「ここ見て」を送りました".into();
         }
-        self.pause(350).await;
         let st = self.0.st.lock().unwrap();
         Ok(Reply::ok(format!(
             "再生位置 {}・選択 {} 件{said}",
