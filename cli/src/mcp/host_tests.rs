@@ -64,7 +64,6 @@ impl Host {
                 dir: Some(self.tmp.path().join("media")),
                 ..Default::default()
             },
-            instant: true,
             any_path: true,
             state_dir: Some(self.tmp.path().join("agents")),
         })
@@ -468,6 +467,38 @@ async fn sees_what_people_do() {
     assert_eq!(wait(json!(["left"])).await[0]["name"], "はなこ");
 }
 
+/// 見ている人がいても、わざと待たずにまとめて書く
+#[tokio::test]
+async fn never_waits_for_people() {
+    let host = Host::start(&["p"], false).await;
+    let a = host.agent("A").await;
+    let mut p = Peer::join(&host.human(), json!({ "name": "はなこ" })).await;
+    a.wait_for(Duration::from_secs(5), |st| {
+        st.peers.iter().any(|p| !p.agent).then_some(())
+    })
+    .await
+    .unwrap();
+    let list: Vec<Value> = (0..300)
+        .map(|i| json!({ "t": i, "text": format!("{i}") }))
+        .collect();
+    let start = Instant::now();
+    ok(&a, "look", json!({ "t": 3 })).await;
+    ok(&a, "add_comments", json!({ "comments": list })).await;
+    ok(&a, "undo", json!({})).await;
+    // 前は、足すだけで 20 秒かけていた
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    let c = p.until(|v| v["type"] == "change").await;
+    assert_eq!(
+        c["change"]["ops"].as_array().unwrap().len(),
+        300,
+        "1つにまとめて送る"
+    );
+}
+
 /// つないだ直後に届くものは、いつも全体（snapshot）が先（ほかの人の変更が先だと、snapshot で消えてずれる）
 #[tokio::test(flavor = "multi_thread")]
 async fn snapshot_comes_first() {
@@ -732,7 +763,23 @@ async fn time_machine_and_pause() {
         json!({ "filter": { "query": "一" }, "cmd_add": "red" }),
     )
     .await;
-    snaps(base.len() + 2).await;
+    // 書き込みが溜まっていると、いくつかの変更が1つのコミットにまとまる（git が遅いとき）。
+    // 数ではなく、一番新しいコミットに今の中身が入ったことで待つ
+    let mut latest = json!({});
+    for _ in 0..100 {
+        let newest = snaps(base.len() + 1).await[0]["commit"].clone();
+        let r = ok(&a, "show_snapshot", json!({ "commit": newest })).await;
+        latest = serde_json::from_str(&r).unwrap();
+        if ["added", "updated", "deleted"]
+            .iter()
+            .all(|k| latest[*k] == json!([]))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(latest["comments_then"], json!(2), "{latest}");
+    assert_eq!(latest["updated"], json!([]), "{latest}");
     let d: Value =
         serde_json::from_str(&ok(&a, "show_snapshot", json!({ "commit": commit })).await).unwrap();
     assert_eq!(
@@ -947,7 +994,10 @@ async fn watches_and_exports_the_video() {
     fails(&a, "get_frames", json!({ "from": 60 })).await;
 
     let v: Value = serde_json::from_str(&ok(&a, "analyze_video", json!({})).await).unwrap();
-    let cut = v["scene_changes"][0].as_f64().unwrap();
+    let cut = v["scene_changes"][0]["t"].as_f64().unwrap();
+    // 変わった割合は小数 1 けた（% の数字だけ。33.900001… のような端数を出さない）
+    let area = v["scene_changes"][0]["area"].to_string();
+    assert!(area.len() <= 5, "{area}");
     assert!((cut - 2.0).abs() < 0.2, "{v}");
     let quiet = &v["silences"][0];
     assert!(
