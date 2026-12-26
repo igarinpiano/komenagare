@@ -5,9 +5,20 @@
 //! ホストから見ると、ブラウザと同じ取り決め（server.rs の冒頭）でつないでくる1人の参加者
 //! （hello に agent: true を付ける）。名前と色が付き、変更履歴・衝突にも人と同じように載る。
 //!
-//! 入口は2つで、どちらも同じ道具（`Agent::call`）を呼ぶ。AI にできることは手でも同じようにできる:
+//! 入口は3つで、どれも同じ道具（`Agent::call`）を呼ぶ。AI にできることは手でも同じようにできる:
 //!   MCP    標準入出力で JSON-RPC（1行1通）。AI のアプリ（Claude Code など）がこのコマンドを起動して道具を呼ぶ
+//!   HTTP   --http。同じことを HTTP（Streamable HTTP）で。このパソコンでコマンドを起動できない AI から使う
 //!   手動   --manual（標準入力から1行ずつ）と --script FILE。確認・デモ・デバッグ用
+//!
+//! 中身の分け方（mcp/）
+//!   tools.rs    道具の一覧（名前・説明・引数）と、AI への使い方の説明
+//!   rpc.rs      MCP の取り決め（標準入出力と HTTP）
+//!   edit.rs     コメントを読む・直す・確かめる・読み込む・書き出す
+//!   history.rs  元に戻す・変更履歴・衝突・タイムマシン・プロジェクトの切り替え
+//!   watch.rs    様子・出来事・動画（見る・聞く・書き出す）
+//!   media.rs    ffmpeg と文字起こし
+//!   jobs.rs     時間のかかる仕事を、1回の呼び出しの時間を超えて続ける
+//!   manual.rs   手動と台本
 //!
 //! 動きの見せ方: 道具は「カーソルを動かす → 変更を送る → 選ぶ」を少しずつ間を空けて行い、
 //! ブラウザはその間をなめらかにつなぐ（js/app.js の peerEase）。--instant で間を空けない。
@@ -16,17 +27,29 @@
 //! 書き込む道具は再開を待ち、待ちきれなければ「一時停止中」と返す（読む道具は使える）。
 
 use crate::store::{uuid_v7, Change, Comment, Fields, Op, Store};
-use anyhow::{anyhow, bail, Context, Result};
-use base64::Engine;
+use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
+use jobs::{Jobs, Reporter};
+use media::{Media, Video};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Notify};
 use tokio_tungstenite::tungstenite::Message;
+
+mod edit;
+mod history;
+mod jobs;
+mod manual;
+pub mod media;
+mod rpc;
+mod tools;
+mod watch;
+
+pub use manual::manual;
+pub use rpc::{parse_addr, serve_http, serve_stdio, HttpOptions};
 
 /// 書き込む道具が、つながる・再開されるのを待つ時間（MCP のクライアントは 60 秒ほどで見切ることが多い）
 const READY_WAIT: Duration = Duration::from_secs(45);
@@ -44,12 +67,17 @@ const ITEMS_MAX: usize = 2000;
 const TIME_MAX: f64 = 1e7;
 /// 本文の上限（文字。画面と同じ）
 const TEXT_MAX: usize = 100_000;
-/// 一度に渡すコマ（画像）の数の上限
-const FRAMES_MAX: u64 = 16;
-/// 切り出す動画の長さの上限（秒）
-const CLIP_MAX: f64 = 600.0;
-/// 結果に埋め込む動画の大きさの上限（バイト。base64 にすると 4/3 倍になる）
-const EMBED_MAX: u64 = 24 << 20;
+/// 1つの変更セットで送る op の数と大きさの目安（js/app.js の collabQueue と同じ。ホストは 1 万 op・16MB まで）
+const CHUNK_OPS: usize = 2000;
+const CHUNK_BYTES: usize = 2 << 20;
+/// 元に戻せる操作の数（画面と同じ）
+const UNDO_KEEP: usize = 100;
+/// 道具が終わってから「いましていること」を残しておく時間（すぐ終わる道具でも、見ている人が読めるように）
+const ACT_KEEP: Duration = Duration::from_millis(1500);
+/// 道具を使い終わってから「考えている」とみなす時間（AI が話し終わったかは、こちらからは分からない）
+const THINK_MAX: Duration = Duration::from_secs(60);
+/// 1つの出来事に並べるコメントの数（多すぎる変更で返事を埋めないように）
+const EVENT_ITEMS: usize = 30;
 
 /* ---------- つなぐ先 ---------- */
 
@@ -142,11 +170,8 @@ impl Target {
         let scheme = if self.tls { "https" } else { "http" };
         format!("{scheme}://{}{path}{key}", self.authority)
     }
-    fn ws(&self) -> String {
-        let mut q = vec![];
-        if let Some(p) = &self.project {
-            q.push(format!("p={}", pct_encode(p)));
-        }
+    fn ws(&self, project: &str) -> String {
+        let mut q = vec![format!("p={}", pct_encode(project))];
         if let Some(k) = &self.token {
             q.push(format!("k={}", pct_encode(k)));
         }
@@ -168,10 +193,24 @@ fn http_json(req: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Resu
     Ok(serde_json::from_str(&text)?)
 }
 
+/// /api/projects の返事から、プロジェクトの id と名前
+fn project_list(info: &Value) -> Vec<(String, String)> {
+    info["projects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            Some((
+                p["id"].as_str()?.to_string(),
+                p["name"].as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
 /// この参加者がホストに名乗るための控え（ブラウザの localStorage に当たるもの）。
 /// client_key は色と「同じ参加者か」の見分けに、session は --otp のログインに使う
-fn state_file(target: &Target, name: &str) -> Option<PathBuf> {
-    let dir = crate::auth::Auth::default_dir()?.parent()?.join("agents");
+fn state_file(dir: &Path, target: &Target, name: &str) -> PathBuf {
     let host: String = target
         .authority
         .chars()
@@ -181,7 +220,7 @@ fn state_file(target: &Target, name: &str) -> Option<PathBuf> {
     let h = name.bytes().fold(0xcbf29ce484222325u64, |h, b| {
         (h ^ b as u64).wrapping_mul(0x100000001b3)
     });
-    Some(dir.join(format!("{host}-{h:016x}.json")))
+    dir.join(format!("{host}-{h:016x}.json"))
 }
 
 fn write_private(path: &Path, text: &str) -> Result<()> {
@@ -205,170 +244,7 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-/* ---------- 動画（コマと範囲の切り出し） ---------- */
-
-/// 切り出したコマ・動画の置き場所の既定。一時フォルダはほかのユーザーも書けるので、先回りして同じ名前の
-/// フォルダやリンクを置かれないよう、起動ごとに当てられない名前にする
-fn default_media_dir() -> &'static Path {
-    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        std::env::temp_dir().join(format!("komenagare-mcp-{}", crate::auth::random_hex(16)))
-    })
-}
-
-/// 置き場所を作る（既定の場所なら、自分だけが読めるようにする）
-fn make_media_dir(dir: &Path) -> std::io::Result<()> {
-    let mut b = std::fs::DirBuilder::new();
-    b.recursive(true);
-    #[cfg(unix)]
-    if dir == default_media_dir() {
-        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-    }
-    b.create(dir)
-}
-
-pub struct Video {
-    path: PathBuf,
-    duration: Option<f64>,
-    /// 切り出したファイルの置き場所
-    out_dir: PathBuf,
-}
-
-impl Video {
-    pub fn open(path: &Path, out_dir: Option<&Path>) -> Result<Video> {
-        if !path.is_file() {
-            bail!("動画が見つかりません: {}", path.display());
-        }
-        let out = std::process::Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "csv=p=0",
-            ])
-            .arg(path)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .context("ffprobe を動かせません。動画を渡すには ffmpeg（ffprobe も一緒に入ります）が必要です")?;
-        let duration = String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|d| d.is_finite() && *d > 0.0);
-        let out_dir = match out_dir {
-            Some(d) => d.to_path_buf(),
-            None => default_media_dir().to_path_buf(),
-        };
-        Ok(Video {
-            path: path.to_path_buf(),
-            duration,
-            out_dir,
-        })
-    }
-
-    async fn ffmpeg(args: Vec<std::ffi::OsString>) -> Result<Vec<u8>> {
-        let out = tokio::process::Command::new("ffmpeg")
-            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await
-            .context("ffmpeg を動かせません")?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            bail!(
-                "ffmpeg が失敗しました: {}",
-                err.lines().last().unwrap_or("").trim()
-            );
-        }
-        Ok(out.stdout)
-    }
-
-    /// その時刻のコマ（JPEG）
-    async fn frame(&self, t: f64, width: u64) -> Result<Vec<u8>> {
-        let mut a: Vec<std::ffi::OsString> =
-            vec!["-ss".into(), format!("{t:.3}").into(), "-i".into()];
-        a.push(self.path.clone().into());
-        for s in [
-            "-frames:v",
-            "1",
-            "-vf",
-            &format!("scale='min({width},iw)':-2"),
-            "-q:v",
-            "5",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "mjpeg",
-            "-",
-        ] {
-            a.push(s.into());
-        }
-        let data = Self::ffmpeg(a).await?;
-        if data.is_empty() {
-            bail!(
-                "{} のコマを取り出せませんでした（動画の長さを超えていませんか）",
-                fmt_time(t)
-            );
-        }
-        Ok(data)
-    }
-
-    /// 範囲を切り出した動画（mp4。小さくして置く）
-    async fn clip(&self, from: f64, to: f64, height: u64, audio: bool) -> Result<PathBuf> {
-        make_media_dir(&self.out_dir)?;
-        let name = format!(
-            "clip-{}-{}-{}.mp4",
-            (from * 100.0).round() as u64,
-            (to * 100.0).round() as u64,
-            height
-        );
-        let out = self.out_dir.join(name);
-        let mut a: Vec<std::ffi::OsString> =
-            vec!["-ss".into(), format!("{from:.3}").into(), "-i".into()];
-        a.push(self.path.clone().into());
-        for s in [
-            "-t",
-            &format!("{:.3}", to - from),
-            "-vf",
-            &format!("scale=-2:'min({height},ih)'"),
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "28",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-        ] {
-            a.push(s.into());
-        }
-        if audio {
-            for s in ["-c:a", "aac", "-b:a", "64k", "-ac", "1"] {
-                a.push(s.into());
-            }
-        } else {
-            a.push("-an".into());
-        }
-        a.push(out.clone().into());
-        Self::ffmpeg(a).await?;
-        Ok(out)
-    }
-}
-
 /* ---------- 参加者としての状態 ---------- */
-
-pub struct Opts {
-    pub name: String,
-    /// 動きを見せる間を空けない
-    pub instant: bool,
-    pub video: Option<Video>,
-}
 
 struct PeerInfo {
     id: u64,
@@ -382,69 +258,151 @@ struct Pending {
     text: String,
     change: Change,
     ack: Option<Value>,
+    /// もう待っていない（返事が遅い・取り消された）。送り直さないが、返事が来たら手元には当てる
+    /// （ホストには入っていることがあるので、当てないと手元がホストとずれる）
+    abandoned: bool,
+}
+
+/// 元に戻せる操作（道具の1回の呼び出し分）
+#[derive(Clone)]
+struct Undo {
+    label: String,
+    ops: Vec<Op>,
 }
 
 #[derive(Default)]
 struct State {
     connected: bool,
+    /// 一度でもホストの中身を受け取ったか（つなぎ直したとき、切れていた間の変更を出来事にするため）
+    synced: bool,
     /// つなぎ直しても直らない失敗（版が合わない・ログインが切れた・プロジェクトが無い）
     fatal: Option<String>,
     store: Store,
+    /// 最後に受け取った変更の通し番号と、ホストの起動ごとの id（つなぎ直したら、ここからの変更だけをもらう）
+    rev: u64,
+    epoch: Option<String>,
     me: u64,
     my_name: String,
+    /// ホストでコマンドを打てる（タイムマシンを使える）か
+    remote: Option<String>,
     peers: Vec<PeerInfo>,
+    /// つながってから参加者の一覧を受け取ったか（初めの一覧の人を「入ってきた」とみなさないように）
+    peers_ready: bool,
     presence: HashMap<u64, Value>,
     /// 一時停止中（止めた人の名前）
     held: Option<String>,
     pending: HashMap<String, Pending>,
+    /// 自分が送った変更セットの id
+    sent: HashSet<String>,
     events: VecDeque<Value>,
+    /// 溜まりすぎて捨てた出来事の数
+    dropped: usize,
+    undo: Vec<Undo>,
+    redo: Vec<Undo>,
+    /// ほかの人の変更と重なって入らなかった自分の変更（形はホストに預けるものと同じ）
+    my_conflicts: Vec<Value>,
+    /// ホストに預けられている衝突（全員に見えている）
+    conflicts: Vec<Value>,
+    /// ホストに聞いたことの返事（history・tm_*）
+    replies: HashMap<String, Value>,
     // 自分の様子（presence で配る）
     t: f64,
     sel: Vec<String>,
     cur: Option<Value>,
-    note: String,
+    /// 動いている道具（始めた順）と、見せている「いましていること」（道具が終わっても少し残し、そのあとは「考えている」にする）
+    acts: Vec<Act>,
+    shown: Option<Act>,
+    act_seq: u64,
+    /// AI が look で書いた、していること・考えていること（次に変えるまで出しておく）
+    say: String,
+}
+
+/// いましていること。kind は種類（tools::doing。画面が言葉にする。js/app.js の AGENT_ACTS）
+#[derive(Clone)]
+struct Act {
+    seq: u64,
+    kind: &'static str,
+    /// 日本語の説明（種類を知らない前の画面に出す）
+    note: &'static str,
+    /// 進み具合（何件のうち何件）
+    count: Option<(usize, usize)>,
+    /// 進み具合（%）
+    percent: Option<u32>,
+}
+
+impl Act {
+    fn new(kind: &'static str, note: &'static str) -> Act {
+        Act {
+            seq: 0,
+            kind,
+            note,
+            count: None,
+            percent: None,
+        }
+    }
+}
+
+/// 送るもの・つなぎ直しの指示
+enum Out {
+    Text(String),
+    Reconnect,
 }
 
 struct Shared {
     st: Mutex<State>,
-    out: mpsc::UnboundedSender<String>,
+    out: mpsc::UnboundedSender<Out>,
     notify: Notify,
-    opts: Opts,
+    name: String,
+    /// 動きを見せる間を空けない
+    instant: bool,
+    media: Media,
+    jobs: Jobs,
+    /// AI が渡したパスのファイルを、置き場所（--media-dir）の外でも開いてよいか（HTTP では開かせない）
+    any_path: bool,
     target: Target,
+    session: Option<String>,
     hello: Value,
-    project_name: String,
+    /// つなぐプロジェクト（id と名前）
+    project: Mutex<(String, String)>,
+    /// ホストに聞いて返事を待つ間（返事に番号が無いものがあるので、1つずつ）
+    asking: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone)]
 pub struct Agent(Arc<Shared>);
 
 /// 道具の結果
-pub struct Out {
+pub struct Reply {
     pub text: String,
     pub error: bool,
-    pub media: Vec<Media>,
+    pub media: Vec<Attached>,
 }
 
-pub enum Media {
+/// 結果に付けるもの
+pub enum Attached {
     Jpeg(Vec<u8>),
-    Video { path: PathBuf, embed: bool },
+    File { path: PathBuf, mime: &'static str },
 }
 
-impl Out {
-    fn ok(text: impl Into<String>) -> Out {
-        Out {
+impl Reply {
+    fn ok(text: impl Into<String>) -> Reply {
+        Reply {
             text: text.into(),
             error: false,
             media: vec![],
         }
     }
-    fn err(text: impl Into<String>) -> Out {
-        Out {
+    fn err(text: impl Into<String>) -> Reply {
+        Reply {
             text: text.into(),
             error: true,
             media: vec![],
         }
     }
+}
+
+fn round2(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
 }
 
 fn fmt_time(t: f64) -> String {
@@ -474,20 +432,6 @@ fn norm_text(s: &str) -> String {
         .collect()
 }
 
-/// タイムラインの段の組（上・流・下。js/app.js の TL_GROUPS の順）
-fn lane_group(cmd: &str) -> u64 {
-    let mut g = 1;
-    for w in cmd.split_whitespace() {
-        match w {
-            "ue" => g = 0,
-            "naka" => g = 1,
-            "shita" => g = 2,
-            _ => {}
-        }
-    }
-    g
-}
-
 fn comment_json(c: &Comment) -> Value {
     json!({ "id": c.id, "t": c.t, "time": fmt_time(c.t), "cmd": c.cmd, "text": c.text })
 }
@@ -504,15 +448,86 @@ impl State {
     fn event(&mut self, v: Value) {
         if self.events.len() >= EVENTS_KEEP {
             self.events.pop_front();
+            self.dropped += 1;
         }
         self.events.push_back(v);
     }
+    /// 見ているところを動かす。コメントを指すときは id も配り、画面ではそのコメントの段にカーソルが出る
+    fn point(&mut self, t: f64, at: Option<&Comment>) {
+        self.t = t;
+        self.cur = Some(match at {
+            Some(c) => json!({ "a": "tl", "t": t, "id": c.id,
+                "y": { "g": crate::render::lane_group(&c.cmd), "l": 0.5 } }),
+            None => json!({ "a": "tl", "t": t, "y": null }),
+        });
+    }
+    /// 道具を始めた（番号を返す）
+    fn begin(&mut self, mut act: Act) -> u64 {
+        self.act_seq += 1;
+        act.seq = self.act_seq;
+        self.acts.push(act.clone());
+        self.shown = Some(act);
+        self.act_seq
+    }
+    /// いま動いている道具の進み具合
+    fn progress(&mut self, f: impl Fn(&mut Act)) {
+        let Some(a) = self.acts.last_mut() else {
+            return;
+        };
+        f(a);
+        if self.shown.as_ref().is_some_and(|s| s.seq == a.seq) {
+            self.shown = Some(a.clone());
+        }
+    }
     fn presence_msg(&self, video: Option<f64>) -> String {
+        let act = self.shown.as_ref();
+        // note は、act を知らない前の画面のため（道具の説明か、AI が書いたこと）
+        let note = match act {
+            _ if self.held.is_some() => "一時停止中".to_string(),
+            Some(a) if a.kind != "think" || self.say.is_empty() => match a.count {
+                Some((n, of)) => format!("{} {n}/{of}", a.note),
+                None => a.note.to_string(),
+            },
+            _ => self.say.clone(),
+        };
         json!({ "type": "presence", "state": {
             "t": self.t, "playing": false, "rate": 1, "sel": self.sel, "view": null, "cur": self.cur,
-            "video": video.map(|d| json!({ "d": d })), "note": self.note,
+            "video": video.map(|d| json!({ "d": d })), "note": note, "say": self.say,
+            "act": act.map(|a| json!({ "k": a.kind, "n": a.count.map(|c| c.0), "of": a.count.map(|c| c.1), "pct": a.percent })),
         } })
         .to_string()
+    }
+    /// 送り直す変更（返事の無いもの）
+    fn resend(&self) -> Vec<String> {
+        self.pending
+            .values()
+            .filter(|p| p.ack.is_none() && !p.abandoned)
+            .map(|p| p.text.clone())
+            .collect()
+    }
+    fn push_undo(&mut self, label: &str, ops: Vec<Op>) {
+        if ops.is_empty() {
+            return;
+        }
+        if self.undo.len() >= UNDO_KEEP {
+            self.undo.remove(0);
+        }
+        self.undo.push(Undo {
+            label: label.into(),
+            ops,
+        });
+        self.redo.clear();
+    }
+    /// 選んでいるコメントの中身
+    fn selected(&self, presence: &Value) -> Vec<Value> {
+        presence["sel"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.store.get(id.as_str()?))
+            .take(50)
+            .map(comment_json)
+            .collect()
     }
     /// id か、id の先頭の何文字か（1つに決まるとき）からコメントを探す
     fn find(&self, id: &str) -> Result<Comment, String> {
@@ -541,14 +556,24 @@ impl State {
 
 impl Shared {
     fn video_d(&self) -> Option<f64> {
-        self.opts.video.as_ref().and_then(|v| v.duration)
+        self.media.video().and_then(|v| v.duration)
     }
     fn send(&self, text: String) {
-        let _ = self.out.send(text);
+        let _ = self.out.send(Out::Text(text));
     }
     fn send_presence(&self) {
         let msg = self.st.lock().unwrap().presence_msg(self.video_d());
         self.send(msg);
+    }
+    /// つながったときに名乗る文。前に受け取ったところがあれば、そこからの変更だけをもらう
+    fn hello(&self) -> String {
+        let st = self.st.lock().unwrap();
+        let mut hello = self.hello.clone();
+        if let Some(epoch) = &st.epoch {
+            hello["since"] = json!(st.rev);
+            hello["epoch"] = json!(epoch);
+        }
+        hello.to_string()
     }
 
     /// ホストから届いた1通を当てる。すぐに送り返すものを返す
@@ -557,100 +582,71 @@ impl Shared {
             return vec![];
         };
         let mut reply = vec![];
-        let mut st = self.st.lock().unwrap();
+        let mut guard = self.st.lock().unwrap();
+        let st = &mut *guard;
         match v["type"].as_str() {
             Some("snapshot") => {
-                let comments: Vec<Comment> =
-                    serde_json::from_value(v["comments"].clone()).unwrap_or_default();
-                st.store = Store::new(comments);
-                st.me = v["you"].as_u64().unwrap_or(0);
-                st.my_name = v["name"].as_str().unwrap_or("").to_string();
-                st.connected = true;
+                on_snapshot(st, &v);
                 // 送ったまま返事の無い変更を送り直す
-                reply.extend(
-                    st.pending
-                        .values()
-                        .filter(|p| p.ack.is_none())
-                        .map(|p| p.text.clone()),
-                );
+                reply.extend(st.resend());
                 reply.push(st.presence_msg(self.video_d()));
             }
             Some("change") => {
+                if let Some(rev) = v["rev"].as_u64() {
+                    st.rev = st.rev.max(rev);
+                }
                 if let Ok(change) = serde_json::from_value::<Change>(v["change"].clone()) {
-                    let ev = change_event(&st.store, &change, v["author"].as_str().unwrap_or(""));
+                    let ev = change_event(&st.store, &change, &v);
                     st.store.apply(&change, false);
                     st.event(ev);
                 }
             }
-            Some("ack") => {
-                let id = v["id"].as_str().unwrap_or("").to_string();
-                if let Some(change) = st.pending.get(&id).map(|p| p.change.clone()) {
-                    // 自分の変更はホストから change では届かないので、ここで手元に当てる
-                    st.store.apply(&change, false);
-                    for f in v["fix"].as_array().into_iter().flatten() {
-                        match serde_json::from_value::<Comment>(f["comment"].clone()) {
-                            Ok(c) => st.store.put(c),
-                            Err(_) => st.store.remove(f["id"].as_str().unwrap_or("")),
-                        }
-                    }
-                    if let Some(p) = st.pending.get_mut(&id) {
-                        p.ack = Some(v.clone());
-                    }
+            Some("ack") => on_ack(st, &v),
+            // 一時停止中で断られた（止められたことは peers で届く。再開されたら送り直す）
+            Some("held") => {
+                let id = v["id"].as_str().unwrap_or("");
+                if st.pending.get(id).is_some_and(|p| p.abandoned) {
+                    st.pending.remove(id);
                 }
             }
-            // 一時停止中で断られた（止められたことは peers で届く。再開されたら送り直す）
-            Some("held") => {}
             Some("peers") => {
-                st.peers = v["peers"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|p| PeerInfo {
-                        id: p["id"].as_u64().unwrap_or(0),
-                        name: p["name"].as_str().unwrap_or("").to_string(),
-                        agent: p["agent"].as_bool() == Some(true),
-                        held: p["held"].as_str().map(str::to_string),
-                    })
-                    .collect();
-                let ids: Vec<u64> = st.peers.iter().map(|p| p.id).collect();
-                st.presence.retain(|id, _| ids.contains(id));
-                let me = st.me;
-                let held = st
-                    .peers
-                    .iter()
-                    .find(|p| p.id == me)
-                    .and_then(|p| p.held.clone());
-                if held != st.held {
-                    match &held {
-                        Some(by) => st.event(json!({ "kind": "paused", "by": by })),
-                        None => {
-                            st.event(json!({ "kind": "resumed" }));
-                            // 止められていた間に断られた変更を送り直す
-                            reply.extend(
-                                st.pending
-                                    .values()
-                                    .filter(|p| p.ack.is_none())
-                                    .map(|p| p.text.clone()),
-                            );
-                        }
+                if on_peers(st, &v) {
+                    if st.held.is_none() {
+                        // 止められていた間に断られた変更を送り直す
+                        reply.extend(st.resend());
                     }
-                    st.held = held;
-                    st.note = if st.held.is_some() {
-                        "一時停止中".into()
-                    } else {
-                        String::new()
-                    };
                     reply.push(st.presence_msg(self.video_d()));
                 }
             }
             Some("presence") => {
                 if let Some(id) = v["id"].as_u64() {
-                    st.presence.insert(id, v["state"].clone());
+                    on_presence(st, id, &v["state"]);
                 }
             }
             Some("call") => {
-                let ev = json!({ "kind": "call", "name": v["name"], "t": v["state"]["t"], "sel": v["state"]["sel"] });
+                let state = &v["state"];
+                let ev = json!({ "kind": "call", "name": v["name"], "t": state["t"], "selected": st.selected(state) });
                 st.event(ev);
+            }
+            Some("conflicts") => {
+                let list: Vec<Value> = v["list"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| r["key"].is_string() && r["id"].is_string())
+                    .cloned()
+                    .collect();
+                let has = |list: &[Value], r: &Value| list.iter().any(|x| x["key"] == r["key"]);
+                let new = list.iter().filter(|r| !has(&st.conflicts, r)).count();
+                // ホストに預けられたものは、手元の控えから外す
+                st.my_conflicts.retain(|r| !has(&list, r));
+                st.conflicts = list;
+                if new > 0 && st.peers_ready {
+                    st.event(json!({ "kind": "conflicts", "new": new, "hint": "list_conflicts で見られます" }));
+                }
+            }
+            Some(k @ ("history" | "tm_log" | "tm_show" | "tm_restore")) => {
+                st.replies.insert(k.to_string(), v);
             }
             Some("error") => {
                 let msg = v["message"].as_str().unwrap_or("").to_string();
@@ -663,33 +659,251 @@ impl Shared {
             }
             _ => {}
         }
-        drop(st);
+        drop(guard);
         self.notify.notify_waiters();
         reply
     }
 }
 
-/// ほかの人の変更を、出来事として読みやすくする（当てる前の store で元の値を見る）
-fn change_event(store: &Store, change: &Change, author: &str) -> Value {
-    let (mut added, mut updated, mut deleted) = (vec![], vec![], vec![]);
-    for op in &change.ops {
-        match op {
-            Op::Add { id, after } => {
-                added.push(json!({ "id": id, "t": after.t, "cmd": after.cmd, "text": after.text }))
+/// つながったときの中身を当てる。つなぎ直しなら、切れていた間のほかの人の変更を出来事にする
+fn on_snapshot(st: &mut State, v: &Value) {
+    if let Some(list) = v["changes"].as_array() {
+        // 切れていた間の変更だけが届いた（古い順。自分の変更も混ざる）
+        for e in list {
+            let Ok(change) = serde_json::from_value::<Change>(e["change"].clone()) else {
+                continue;
+            };
+            if !st.sent.contains(&change.id) {
+                let mut ev = change_event(&st.store, &change, e);
+                ev["while_disconnected"] = json!(true);
+                st.event(ev);
             }
-            Op::Update { id, after, .. } => {
-                let mut o = json!({ "id": id });
-                if let Some(c) = store.get(id) {
-                    o["was"] = json!({ "t": c.t, "cmd": c.cmd, "text": clip_chars(&c.text, 200) });
-                }
-                o["now"] = serde_json::to_value(after).unwrap_or(Value::Null);
-                updated.push(o);
+            st.store.apply(&change, false);
+        }
+    } else {
+        let new = Store::new(serde_json::from_value(v["comments"].clone()).unwrap_or_default());
+        if st.synced {
+            // だれの変更かは分からないので、前との違いだけを知らせる（自分の送りかけのものは除く）
+            let mine: HashSet<&str> = st
+                .pending
+                .values()
+                .flat_map(|p| p.change.ops.iter().map(Op::id))
+                .collect();
+            let ops: Vec<Op> = st
+                .store
+                .ops_to(&new)
+                .into_iter()
+                .filter(|o| !mine.contains(o.id()))
+                .collect();
+            if !ops.is_empty() {
+                let change = Change {
+                    id: String::new(),
+                    ops,
+                };
+                let mut ev = change_event(&st.store, &change, &Value::Null);
+                ev["while_disconnected"] = json!(true);
+                st.event(ev);
             }
-            Op::Delete { id, .. } => deleted.push(json!({ "id": id,
-                "text": store.get(id).map(|c| clip_chars(&c.text, 200)) })),
+        }
+        st.store = new;
+    }
+    st.pending.retain(|_, p| !p.abandoned);
+    st.rev = v["rev"].as_u64().unwrap_or(0);
+    st.epoch = v["epoch"].as_str().map(str::to_string);
+    st.me = v["you"].as_u64().unwrap_or(0);
+    st.my_name = v["name"].as_str().unwrap_or("").to_string();
+    st.remote = v["remote"].as_str().map(str::to_string);
+    st.connected = true;
+    st.synced = true;
+    // 前のホスト（0.14 まで）は、参加者の一覧を先に送ることがある（そのときは自分がどれか、まだ分からない）
+    if !st.peers.is_empty() {
+        update_held(st);
+    }
+}
+
+/// 自分の変更の返事。自分の変更はホストから change では届かないので、ここで手元に当てる
+fn on_ack(st: &mut State, v: &Value) {
+    let id = v["id"].as_str().unwrap_or("").to_string();
+    let Some(change) = st.pending.get(&id).map(|p| p.change.clone()) else {
+        return;
+    };
+    let fix: HashMap<&str, &Value> = v["fix"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| Some((f["id"].as_str()?, &f["comment"])))
+        .collect();
+    // 衝突した変更は、あとで選べるように控える（js/app.js の collabAddConflicts と同じ形）
+    for c in v["conflicts"].as_array().into_iter().flatten() {
+        let cid = c["id"].as_str().unwrap_or("");
+        let Some(op) = change.ops.iter().rev().find(|o| o.id() == cid) else {
+            continue;
+        };
+        let theirs = fix.get(cid).copied().cloned().unwrap_or(Value::Null);
+        let local = st.store.get(cid).map(Fields::of).map(|f| json!(f));
+        let on = |base: &Value, f: &Fields| {
+            let mut o = json!({ "t": base["t"], "cmd": base["cmd"], "text": base["text"] });
+            for (k, v) in json!(f).as_object().into_iter().flatten() {
+                o[k] = v.clone();
+            }
+            o
+        };
+        let around = local.as_ref().unwrap_or(&theirs);
+        let (kind, base, mine) = match op {
+            Op::Add { after, .. } => ("add", Value::Null, json!(after)),
+            Op::Update { before, after, .. } => ("update", on(around, before), on(around, after)),
+            Op::Delete { before, .. } => ("delete", on(around, before), Value::Null),
+        };
+        st.my_conflicts.push(
+            json!({ "key": format!("{id}:{cid}"), "id": cid, "reason": c["reason"], "opType": kind,
+            "base": base, "mine": mine, "theirs": theirs, "at": crate::auth::now_ms() }),
+        );
+    }
+    st.store.apply(&change, false);
+    for (id, c) in fix {
+        match serde_json::from_value::<Comment>(c.clone()) {
+            Ok(c) => st.store.put(c),
+            Err(_) => st.store.remove(id),
         }
     }
-    json!({ "kind": "change", "author": author, "added": added, "updated": updated, "deleted": deleted })
+    match st.pending.get_mut(&id) {
+        Some(p) if !p.abandoned => p.ack = Some(v.clone()),
+        _ => {
+            st.pending.remove(&id);
+        }
+    }
+}
+
+/// 参加者の一覧。自分が止められた・再開されたら true
+fn on_peers(st: &mut State, v: &Value) -> bool {
+    let peers: Vec<PeerInfo> = v["peers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| PeerInfo {
+            id: p["id"].as_u64().unwrap_or(0),
+            name: p["name"].as_str().unwrap_or("").to_string(),
+            agent: p["agent"].as_bool() == Some(true),
+            held: p["held"].as_str().map(str::to_string),
+        })
+        .collect();
+    let before = std::mem::replace(&mut st.peers, peers);
+    let me = st.me;
+    let diff = |a: &[PeerInfo], b: &[PeerInfo]| -> Vec<(String, bool)> {
+        a.iter()
+            .filter(|p| p.id != me && b.iter().all(|q| q.id != p.id))
+            .map(|p| (p.name.clone(), p.agent))
+            .collect()
+    };
+    if st.peers_ready {
+        let (joined, left) = (diff(&st.peers, &before), diff(&before, &st.peers));
+        for (kind, list) in [("joined", joined), ("left", left)] {
+            for (name, agent) in list {
+                st.event(json!({ "kind": kind, "name": name, "agent": agent }));
+            }
+        }
+    }
+    st.peers_ready = true;
+    let ids: HashSet<u64> = st.peers.iter().map(|p| p.id).collect();
+    st.presence.retain(|id, _| ids.contains(id));
+    st.connected && update_held(st)
+}
+
+/// 参加者の一覧から、自分が止められているかを読む。変わったら true
+fn update_held(st: &mut State) -> bool {
+    let held = st
+        .peers
+        .iter()
+        .find(|p| p.id == st.me)
+        .and_then(|p| p.held.clone());
+    if held == st.held {
+        return false;
+    }
+    match &held {
+        Some(by) => st.event(json!({ "kind": "paused", "by": by })),
+        None => st.event(json!({ "kind": "resumed" })),
+    }
+    st.held = held;
+    true
+}
+
+/// ほかの人の様子。コメントを選び直したら出来事にする（まだ渡していない同じ人の「選んだ」は新しい方だけ残す）
+fn on_presence(st: &mut State, id: u64, state: &Value) {
+    let old = st.presence.insert(id, state.clone());
+    let Some(old) = old.filter(|o| o["sel"] != state["sel"]) else {
+        return;
+    };
+    drop(old);
+    st.events
+        .retain(|e| !(e["kind"] == "select" && e["peer"] == json!(id)));
+    let selected = st.selected(state);
+    if selected.is_empty() {
+        return;
+    }
+    let who = st.peers.iter().find(|p| p.id == id);
+    // ほかの自動の参加者の選択は、書き込みのたびに動く（頼みごとではない）ので知らせない
+    if who.is_some_and(|p| p.agent) {
+        return;
+    }
+    let ev = json!({ "kind": "select", "peer": id, "name": who.map(|p| &p.name),
+        "t": state["t"], "count": state["sel"].as_array().map(Vec::len), "selected": selected });
+    st.event(ev);
+}
+
+/// ほかの人の変更を、出来事として読みやすくする（当てる前の store で元の値を見る）。
+/// entry はホストの記録の1件（author・rev。分からなければ null）
+fn change_event(store: &Store, change: &Change, entry: &Value) -> Value {
+    let mut ev = json!({ "kind": "change", "author": entry["author"], "rev": entry["rev"] });
+    let sum = describe_ops(Some(store), &change.ops, EVENT_ITEMS);
+    for (k, v) in sum.as_object().into_iter().flatten() {
+        ev[k] = v.clone();
+    }
+    ev
+}
+
+/// 変更の中身を、足した・変えた・消したに分けて並べる（それぞれ keep 件まで。多ければ残りの数を添える）
+fn describe_ops(store: Option<&Store>, ops: &[Op], keep: usize) -> Value {
+    let short = |f: &Fields| {
+        let mut v = json!(f);
+        if let Some(t) = &f.text {
+            v["text"] = json!(clip_chars(t, 200));
+        }
+        v
+    };
+    let (mut added, mut updated, mut deleted) = (vec![], vec![], vec![]);
+    for op in ops {
+        match op {
+            Op::Add { id, after } => {
+                let mut o = short(after);
+                o["id"] = json!(id);
+                added.push(o);
+            }
+            Op::Update { id, before, after } => {
+                let mut o = json!({ "id": id, "was": short(before), "now": short(after) });
+                if let Some(c) = store.and_then(|s| s.get(id)) {
+                    o["was"] = short(&Fields::of(c));
+                }
+                updated.push(o);
+            }
+            Op::Delete { id, before } => {
+                let mut o = store
+                    .and_then(|s| s.get(id))
+                    .map_or_else(|| short(before), |c| short(&Fields::of(c)));
+                o["id"] = json!(id);
+                deleted.push(o);
+            }
+        }
+    }
+    let mut v = json!({});
+    for (k, mut list) in [("added", added), ("updated", updated), ("deleted", deleted)] {
+        let n = list.len();
+        if n > keep {
+            list.truncate(keep);
+            v[format!("{k}_more")] = json!(n - keep);
+        }
+        v[k] = json!(list);
+    }
+    v
 }
 
 fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
@@ -705,7 +919,7 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
 }
 
 /// つなぎ続ける（切れたらつなぎ直す）
-async fn conn_loop(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<String>) {
+async fn conn_loop(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Out>) {
     let mut retry = 0u32;
     let mut said = false;
     loop {
@@ -713,10 +927,13 @@ async fn conn_loop(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<String>) {
             true => tls_config().ok().map(tokio_tungstenite::Connector::Rustls),
             false => Some(tokio_tungstenite::Connector::Plain),
         };
+        // 別のプロジェクトへつなぎ直すところか（待たずにつなぐ）
+        let mut moving = false;
+        let project = sh.project.lock().unwrap().0.clone();
         let conn = tokio::time::timeout(
             Duration::from_secs(20),
             tokio_tungstenite::connect_async_tls_with_config(
-                sh.target.ws(),
+                sh.target.ws(&project),
                 None,
                 false,
                 connector,
@@ -728,10 +945,9 @@ async fn conn_loop(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<String>) {
                 let (mut sink, mut stream) = ws.split();
                 // つながる前に溜まったもの（古い presence など）は捨てる
                 while rx.try_recv().is_ok() {}
-                let mut alive = sink
-                    .send(Message::Text(sh.hello.to_string().into()))
-                    .await
-                    .is_ok();
+                moving = sh.project.lock().unwrap().0 != project;
+                let mut alive =
+                    !moving && sink.send(Message::Text(sh.hello().into())).await.is_ok();
                 let mut ping = tokio::time::interval(Duration::from_secs(20));
                 let mut last_in = Instant::now();
                 while alive {
@@ -750,7 +966,11 @@ async fn conn_loop(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<String>) {
                             _ => alive = false,
                         },
                         m = rx.recv() => match m {
-                            Some(m) => alive = sink.send(Message::Text(m.into())).await.is_ok(),
+                            Some(Out::Text(m)) => alive = sink.send(Message::Text(m.into())).await.is_ok(),
+                            Some(Out::Reconnect) => {
+                                moving = true;
+                                alive = false;
+                            }
                             None => return,
                         },
                         _ = ping.tick() => {
@@ -773,13 +993,29 @@ async fn conn_loop(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<String>) {
             let mut st = sh.st.lock().unwrap();
             st.connected = false;
             st.peers.clear();
+            st.peers_ready = false;
             st.presence.clear();
             st.fatal.clone()
         };
         sh.notify.notify_waiters();
+        if moving {
+            // 前のプロジェクトから最後に届いたものを残さない
+            *sh.st.lock().unwrap() = State::default();
+            retry = 0;
+            continue;
+        }
         if let Some(f) = fatal {
             eprintln!("ホストとの接続を終わります: {f}");
-            return;
+            // 別のプロジェクトを選び直したら、またつなぐ
+            loop {
+                match rx.recv().await {
+                    Some(Out::Reconnect) => break,
+                    Some(Out::Text(_)) => {}
+                    None => return,
+                }
+            }
+            retry = 0;
+            continue;
         }
         tokio::time::sleep(Duration::from_millis(500 * 2u64.pow(retry.min(4)))).await;
         retry += 1;
@@ -792,20 +1028,29 @@ pub struct Connect {
     pub code: Option<String>,
     pub project: Option<String>,
     pub video: Option<PathBuf>,
-    pub media_dir: Option<PathBuf>,
+    pub media: media::Options,
     pub instant: bool,
+    /// AI が渡したパスのファイルを、置き場所の外でも開いてよいか
+    pub any_path: bool,
+    /// ログインなどの控えの置き場所（agents_dir）
+    pub state_dir: Option<PathBuf>,
+}
+
+/// ログインなどの控えの置き場所の既定（設定の置き場所の agents/）
+pub fn agents_dir() -> Option<PathBuf> {
+    Some(crate::auth::Auth::default_dir()?.parent()?.join("agents"))
 }
 
 impl Agent {
     /// ホストを確かめて（入り方・プロジェクト）、つなぎ始める
     pub async fn connect(c: Connect) -> Result<Agent> {
-        let mut target = Target::parse(&c.url)?;
+        let target = Target::parse(&c.url)?;
         let name = crate::auth::clean_name(&c.name).context("名前（--name）が空です")?;
         let video = match &c.video {
-            Some(p) => Some(Video::open(p, c.media_dir.as_deref())?),
+            Some(p) => Some(Video::open(p)?),
             None => None,
         };
-        let file = state_file(&target, &name);
+        let file = c.state_dir.map(|d| state_file(&d, &target, &name));
         let mut saved: Value = file
             .as_ref()
             .and_then(|f| std::fs::read_to_string(f).ok())
@@ -864,17 +1109,7 @@ impl Agent {
                 );
             }
         }
-        let projects: Vec<(String, String)> = info["projects"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|p| {
-                Some((
-                    p["id"].as_str()?.to_string(),
-                    p["name"].as_str()?.to_string(),
-                ))
-            })
-            .collect();
+        let projects = project_list(&info);
         let want = c.project.clone().or(target.project.clone());
         let chosen = match &want {
             Some(w) => projects.iter().find(|(id, n)| id == w || n == w),
@@ -888,7 +1123,7 @@ impl Agent {
                 names.join("・")
             );
         };
-        target.project = Some(pid.clone());
+        let project = Mutex::new((pid.clone(), pname.clone()));
         let hello = json!({
             "type": "hello", "protocol": crate::server::PROTOCOL, "name": name, "agent": true,
             "client_key": saved["client_key"], "session": session,
@@ -898,14 +1133,16 @@ impl Agent {
             st: Mutex::new(State::default()),
             out,
             notify: Notify::new(),
-            opts: Opts {
-                name,
-                instant: c.instant,
-                video,
-            },
+            name,
+            instant: c.instant,
+            media: Media::new(c.media, video),
+            jobs: Jobs::default(),
+            any_path: c.any_path,
             target,
+            session: saved["session"].as_str().map(str::to_string),
             hello,
-            project_name: pname.clone(),
+            project,
+            asking: tokio::sync::Mutex::new(()),
         });
         tokio::spawn(conn_loop(sh.clone(), rx));
         Ok(Agent(sh))
@@ -954,7 +1191,7 @@ impl Agent {
     }
 
     async fn pause(&self, ms: u64) {
-        if !self.0.opts.instant && ms > 0 {
+        if !self.0.instant && ms > 0 {
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
     }
@@ -965,20 +1202,68 @@ impl Agent {
         self.0.send_presence();
     }
 
-    /// 変更セットを送って、ホストの返事（ack）を待つ。衝突した op の説明を返す
-    async fn commit(&self, ops: Vec<Op>) -> Result<Vec<String>, String> {
+    /// 道具が終わった。「いましていること」を keep だけ残してから、まだ動いている道具か「考えている」に替える。
+    /// 次の道具が来ないまま THINK_MAX たったら消す（その間に次の道具を始めていたら、何もしない）
+    fn settle(&self, seq: u64, keep: Duration) {
+        let now = {
+            let mut st = self.0.st.lock().unwrap();
+            st.acts.retain(|a| a.seq != seq);
+            st.act_seq
+        };
+        let sh = self.0.clone();
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        rt.spawn(async move {
+            tokio::time::sleep(keep).await;
+            // 替えたら true（新しい道具を始めていれば false）
+            let set = |f: fn(&State) -> Option<Act>| {
+                {
+                    let mut st = sh.st.lock().unwrap();
+                    if st.act_seq != now {
+                        return false;
+                    }
+                    let next = f(&st);
+                    st.shown = next;
+                }
+                sh.send_presence();
+                true
+            };
+            let next = |st: &State| match st.acts.last() {
+                Some(a) => Some(a.clone()),
+                None => Some(Act::new("think", "考えています")),
+            };
+            if set(next) {
+                tokio::time::sleep(THINK_MAX).await;
+                set(|st| st.acts.last().cloned());
+            }
+        });
+    }
+
+    /// 変更セットを送って、ホストの返事（ack）を待つ
+    async fn commit(&self, ops: Vec<Op>) -> Result<Committed, String> {
         self.ready(READY_WAIT).await?;
         let change = Change { id: uuid_v7(), ops };
         let id = change.id.clone();
         let text = json!({ "type": "change", "change": change }).to_string();
-        self.0.st.lock().unwrap().pending.insert(
-            id.clone(),
-            Pending {
-                text: text.clone(),
-                change,
-                ack: None,
-            },
-        );
+        {
+            let mut st = self.0.st.lock().unwrap();
+            st.sent.insert(id.clone());
+            st.pending.insert(
+                id.clone(),
+                Pending {
+                    text: text.clone(),
+                    change: change.clone(),
+                    ack: None,
+                    abandoned: false,
+                },
+            );
+        }
+        // 待つのをやめたら（返事が無い・呼び出しが取り消された）取り下げる（あとから勝手に送られないように）
+        let _waiting = Waiting {
+            agent: self,
+            id: &id,
+        };
         self.0.send(text);
         let ack = self
             .wait_for(ACK_WAIT, |st| {
@@ -989,46 +1274,87 @@ impl Agent {
             })
             .await
             .flatten();
-        // 返事が無かったものは取り下げる（あとから勝手に送られないように）
-        let held = {
-            let mut st = self.0.st.lock().unwrap();
-            st.pending.remove(&id);
-            st.held.clone()
-        };
+        let st = self.0.st.lock().unwrap();
         let Some(ack) = ack else {
-            return Err(match held {
+            return Err(match &st.held {
                 Some(by) => format!("一時停止中です（{by} さんが止めました）。この変更は入っていません"),
                 None => "ホストから返事がありません。この変更は入っていないかもしれません（list_comments で確かめてください）".into(),
             });
         };
-        Ok(ack["conflicts"]
+        let conflicts: Vec<(&str, &str, HashSet<&str>)> = ack["conflicts"]
             .as_array()
             .into_iter()
             .flatten()
             .map(|c| {
-                let why = match c["reason"].as_str() {
-                    Some("modified") => "ほかの人が先に変更していました",
-                    Some("deleted") => "ほかの人が先に削除していました",
-                    Some("exists") => "同じ id のコメントが既にあります",
-                    _ => "衝突しました",
-                };
-                format!(
-                    "{}: {why}（入っていません）",
-                    c["id"].as_str().unwrap_or("")
+                (
+                    c["id"].as_str().unwrap_or(""),
+                    c["reason"].as_str().unwrap_or(""),
+                    c["fields"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect(),
                 )
             })
-            .collect())
+            .collect();
+        let told = conflicts
+            .iter()
+            .map(|(id, reason, _)| {
+                let why = match *reason {
+                    "modified" => "ほかの人が先に変更していました",
+                    "deleted" => "ほかの人が先に削除していました",
+                    "exists" => "同じ id のコメントが既にあります",
+                    _ => "衝突しました",
+                };
+                let now = st
+                    .store
+                    .get(id)
+                    .map(|c| format!("。今の内容: {}", comment_json(c)));
+                format!("{id}: {why}{}", now.unwrap_or_default())
+            })
+            .collect();
+        // 衝突しなかった分だけが入っている（元に戻すときに使う）
+        let applied = change
+            .ops
+            .into_iter()
+            .filter_map(|op| {
+                let Some((_, reason, bad)) = conflicts.iter().find(|c| c.0 == op.id()) else {
+                    return Some(op);
+                };
+                match op {
+                    Op::Update { id, before, after } if *reason == "modified" => {
+                        let left = |mut f: Fields| {
+                            f.t = f.t.filter(|_| !bad.contains("t"));
+                            f.cmd = f.cmd.filter(|_| !bad.contains("cmd"));
+                            f.text = f.text.filter(|_| !bad.contains("text"));
+                            f
+                        };
+                        let (before, after) = (left(before), left(after));
+                        (after != Fields::default()).then_some(Op::Update { id, before, after })
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        Ok(Committed {
+            applied,
+            conflicts: told,
+        })
     }
 
-    /// 1件ずつ（多ければまとめて）カーソルを動かしながら送る。items は（見せる位置のコメント、op）
+    /// 1件ずつ（多ければまとめて）カーソルを動かしながら送る。items は（見せる位置のコメント、op）。
+    /// undo に名前を渡すと、入った変更を「元に戻す」に積む
     async fn act(
         &self,
         what: &str,
         items: Vec<(Comment, Op)>,
         select: bool,
-    ) -> (usize, Vec<String>, Option<String>) {
+        undo: Option<&str>,
+        report: &Reporter,
+    ) -> Acted {
         let n = items.len();
-        let (chunk, wait) = if self.0.opts.instant {
+        let (chunk, wait) = if self.0.instant {
             (n.max(1), 0)
         } else {
             let chunk = n.div_ceil(ACT_STEPS).max(1);
@@ -1037,20 +1363,26 @@ impl Agent {
                 (ACT_BUDGET_MS / n.div_ceil(chunk).max(1) as u64).clamp(140, 700),
             )
         };
-        let (mut done, mut conflicts) = (0, vec![]);
-        for group in items.chunks(chunk) {
+        // 途中で取り消されても、入った分は元に戻せるようにする
+        let mut acting = Acting {
+            agent: self,
+            undo,
+            ops: vec![],
+        };
+        let mut r = Acted::default();
+        for group in chunks(&items, chunk.min(CHUNK_OPS)) {
             if let Err(e) = self.ready(READY_WAIT).await {
-                return (done, conflicts, Some(e));
+                r.stopped = Some(e);
+                break;
             }
             let at = &group[0].0;
+            let ids = || group.iter().map(|(c, _)| c.id.clone()).take(200).collect();
             self.show(|st| {
-                st.t = at.t;
-                st.cur = Some(
-                    json!({ "a": "tl", "t": at.t, "y": { "g": lane_group(&at.cmd), "l": 0.5 } }),
-                );
-                st.note = format!("{what} {}/{n}", done + group.len());
+                st.point(at.t, Some(at));
+                let count = Some((r.done + group.len(), n));
+                st.progress(|a| a.count = count);
                 if !select {
-                    st.sel = group.iter().map(|(c, _)| c.id.clone()).take(200).collect();
+                    st.sel = ids();
                 }
             });
             self.pause(wait * 6 / 10).await;
@@ -1058,785 +1390,250 @@ impl Agent {
                 .commit(group.iter().map(|(_, op)| op.clone()).collect())
                 .await
             {
-                Ok(c) => conflicts.extend(c),
-                Err(e) => return (done, conflicts, Some(e)),
+                Ok(c) => {
+                    r.conflicts.extend(c.conflicts);
+                    acting.ops.extend(c.applied);
+                }
+                Err(e) => {
+                    r.stopped = Some(e);
+                    break;
+                }
             }
-            done += group.len();
-            self.show(|st| {
-                st.sel = if select {
-                    group.iter().map(|(c, _)| c.id.clone()).take(200).collect()
-                } else {
-                    vec![]
-                };
-            });
+            r.done += group.len();
+            report.report(r.done as f64, n as f64, what);
+            self.show(|st| st.sel = if select { ids() } else { vec![] });
             self.pause(wait * 4 / 10).await;
         }
-        self.show(|st| st.note.clear());
-        (done, conflicts, None)
+        drop(acting);
+        r
+    }
+
+    /// ホストに聞いて、返事を待つ（history・tm_*）
+    async fn ask(&self, msg: Value, limit: Duration) -> Result<Value, String> {
+        let kind = msg["type"].as_str().unwrap_or("").to_string();
+        let _one = self.0.asking.lock().await;
+        let link = self
+            .wait_for(READY_WAIT, |st| {
+                (st.connected || st.fatal.is_some()).then(|| {
+                    st.replies.remove(&kind);
+                    st.fatal.clone()
+                })
+            })
+            .await
+            .ok_or("ホストにつながっていません（つなぎ直しています）。しばらくしてからやり直してください")?;
+        if let Some(f) = link {
+            return Err(format!("ホストにつなげません: {f}"));
+        }
+        self.0.send(msg.to_string());
+        let r = self
+            .wait_for(limit, |st| {
+                if !st.connected {
+                    return Some(Err(
+                        "ホストとの接続が切れました。もう一度試してください".to_string()
+                    ));
+                }
+                let r = st.replies.remove(&kind)?;
+                // 前に待ちきれなかったものの返事は使わない
+                (r["commit"] == msg["commit"]).then_some(Ok(r))
+            })
+            .await
+            .ok_or("ホストから返事がありません")??;
+        match r["error"].as_str() {
+            Some(e) => Err(e.to_string()),
+            None => Ok(r),
+        }
+    }
+
+    /// AI が渡したパス（HTTP で動いているときは、置き場所の中だけ）
+    fn local_path(&self, path: &str) -> Result<PathBuf, String> {
+        let p = Path::new(path);
+        if self.0.any_path {
+            return Ok(p.to_path_buf());
+        }
+        let dir = self.0.media.dir();
+        let inside = |p: &Path| Some(p.canonicalize().ok()?.starts_with(dir.canonicalize().ok()?));
+        let p = dir.join(p);
+        match inside(&p) {
+            Some(true) => Ok(p),
+            _ => Err(format!("--http で動いているので、開けるのは置き場所（{}）の中のファイルだけです（komenagare mcp の --media-dir で変えられます）", dir.display())),
+        }
     }
 
     /// 道具を呼ぶ（MCP からも手動からも、ここを通る）
-    pub async fn call(&self, name: &str, args: &Value) -> Out {
-        match name {
-            "status" => self.tool_status(),
-            "list_comments" => self.tool_list(args),
-            "add_comments" => self.tool_add(args).await,
-            "update_comments" => self.tool_update(args).await,
-            "delete_comments" => self.tool_delete(args).await,
+    pub async fn call(&self, name: &str, args: &Value, report: &Reporter) -> Reply {
+        // 引数の名前の書き間違いに気づけるようにする（黙って無視すると、思ったのと違う範囲を直してしまう）
+        if let Some(e) = tools::unknown_args(name, args) {
+            return Reply::err(e);
+        }
+        // つながってすぐ、まだ中身が届いていないのに「コメントはありません」と答えない
+        if ![
+            "status",
+            "wait_for_events",
+            "list_projects",
+            "switch_project",
+        ]
+        .contains(&name)
+        {
+            let first = self
+                .wait_for(READY_WAIT, |st| match &st.fatal {
+                    Some(f) => Some(Err(format!("ホストにつなげません: {f}"))),
+                    None => st.synced.then_some(Ok(())),
+                })
+                .await;
+            match first {
+                Some(Ok(())) => {}
+                Some(Err(e)) => return Reply::err(e),
+                None => return Reply::err("ホストにつながっていません（つなぎ直しています）。しばらくしてからやり直してください"),
+            }
+        }
+        // 何をしているか・どこを見ているかを、ほかの参加者に見せる
+        let _doing = self.doing(name, args);
+        let r = match name {
+            "status" => Ok(self.tool_status()),
             "look" => self.tool_look(args).await,
             "wait_for_events" => self.tool_wait(args).await,
+            "open_video" => self.tool_open_video(args).await,
             "get_frames" => self.tool_frames(args).await,
-            "get_clip" => self.tool_clip(args).await,
-            _ => Out::err(format!("道具「{name}」はありません")),
-        }
-    }
-
-    fn tool_status(&self) -> Out {
-        let st = self.0.st.lock().unwrap();
-        let peers: Vec<Value> = st
-            .peers
-            .iter()
-            .filter(|p| p.id != st.me)
-            .map(|p| {
-                let s = st.presence.get(&p.id);
-                let sel: Vec<Value> = s
-                    .and_then(|s| s["sel"].as_array())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|id| st.store.get(id.as_str()?))
-                    .take(50)
-                    .map(comment_json)
-                    .collect();
-                json!({
-                    "name": p.name, "agent": p.agent, "paused": p.held.is_some(),
-                    "playhead": s.and_then(|s| s["t"].as_f64()), "playing": s.map(|s| s["playing"] == json!(true)),
-                    "selected": sel, "video_duration": s.and_then(|s| s["video"]["d"].as_f64()),
-                })
-            })
-            .collect();
-        let v = &self.0.opts.video;
-        Out::ok(
-            json!({
-                "connected": st.connected, "error": st.fatal,
-                "you": if st.my_name.is_empty() { &self.0.opts.name } else { &st.my_name },
-                "project": self.0.project_name,
-                "paused_by": st.held,
-                "comments": st.store.len(),
-                "your_playhead": st.t, "your_selection": st.sel,
-                "video": v.as_ref().map(|v| json!({ "file": v.path.file_name().map(|n| n.to_string_lossy()), "duration": v.duration })),
-                "participants": peers,
-            })
-            .to_string(),
-        )
-    }
-
-    fn tool_list(&self, args: &Value) -> Out {
-        let st = self.0.st.lock().unwrap();
-        let from = time_arg(&args["from"]).unwrap_or(0.0);
-        let to = time_arg(&args["to"]).unwrap_or(f64::INFINITY);
-        let q = args["query"].as_str().unwrap_or("").to_lowercase();
-        let limit = args["limit"].as_u64().unwrap_or(300).clamp(1, 5000) as usize;
-        let hits: Vec<&Comment> = st
-            .store
-            .sorted()
-            .into_iter()
-            .filter(|c| c.t >= from && c.t <= to)
-            .filter(|c| {
-                q.is_empty()
-                    || c.text.to_lowercase().contains(&q)
-                    || c.cmd.to_lowercase().contains(&q)
-            })
-            .collect();
-        let mut out: Vec<String> = hits
-            .iter()
-            .take(limit)
-            .map(|c| comment_json(c).to_string())
-            .collect();
-        if hits.len() > limit {
-            out.push(format!("（{} 件のうち先頭の {limit} 件。from・to・query で絞るか、limit を増やしてください）", hits.len()));
-        }
-        if out.is_empty() {
-            out.push("（当てはまるコメントはありません）".into());
-        }
-        Out::ok(out.join("\n"))
-    }
-
-    async fn tool_add(&self, args: &Value) -> Out {
-        let Some(list) = args["comments"].as_array().filter(|l| !l.is_empty()) else {
-            return Out::err("comments（[{t, text, cmd?}]）を指定してください");
+            "get_clip" => self.tool_clip(args, report).await,
+            "get_audio" => self.tool_audio(args).await,
+            "analyze_video" => self.tool_analyze(args, report).await,
+            "get_transcript" => self.tool_transcript(args, report).await,
+            "export_video" => self.tool_export_video(args, report).await,
+            "list_comments" => self.tool_list(args),
+            "add_comments" => self.tool_add(args, report).await,
+            "update_comments" => self.tool_update(args, report).await,
+            "delete_comments" => self.tool_delete(args, report).await,
+            "bulk_edit" => self.tool_bulk(args, report).await,
+            "check_comments" => self.tool_check(args).await,
+            "import_comments" => self.tool_import(args, report).await,
+            "export_comments" => self.tool_export(args).await,
+            "undo" => self.tool_undo(args, false, report).await,
+            "redo" => self.tool_undo(args, true, report).await,
+            "history" => self.tool_history(args).await,
+            "revert_changes" => self.tool_revert(args, report).await,
+            "list_conflicts" => Ok(self.tool_conflicts()),
+            "resolve_conflicts" => self.tool_resolve(args, report).await,
+            "list_snapshots" => self.tool_snapshots(args).await,
+            "show_snapshot" => self.tool_snapshot(args).await,
+            "restore_snapshot" => self.tool_restore(args, report).await,
+            "list_projects" => self.tool_projects().await,
+            "switch_project" => self.tool_switch(args).await,
+            _ => Err(format!("道具「{name}」はありません")),
         };
-        if list.len() > ITEMS_MAX {
-            return Out::err(format!("一度に足せるのは {ITEMS_MAX} 件までです"));
-        }
-        let mut items = vec![];
-        for (i, c) in list.iter().enumerate() {
-            let Some(t) = time_arg(&c["t"]) else {
-                return Out::err(format!("{} 件目: t（秒か \"1:23.45\"）を読めません", i + 1));
-            };
-            let text = norm_text(c["text"].as_str().unwrap_or(""));
-            if text.trim().is_empty() {
-                return Out::err(format!("{} 件目: text が空です", i + 1));
-            }
-            let cmd = norm_cmd(c["cmd"].as_str().unwrap_or(""));
-            if cmd.len() > 1000 {
-                return Out::err(format!("{} 件目: cmd が長すぎます", i + 1));
-            }
-            let c = Comment {
-                id: uuid_v7(),
-                t,
-                cmd,
-                text,
-            };
-            let op = Op::Add {
-                id: c.id.clone(),
-                after: Fields::of(&c),
-            };
-            items.push((c, op));
-        }
-        let added: Vec<Value> = items
-            .iter()
-            .map(|(c, _)| json!({ "id": c.id, "t": c.t }))
-            .collect();
-        let (done, conflicts, stopped) = self.act("コメントを追加中", items, true).await;
-        report(
-            "追加",
-            done,
-            added.len(),
-            &added[..done],
-            conflicts,
-            stopped,
-        )
-    }
-
-    async fn tool_update(&self, args: &Value) -> Out {
-        let Some(list) = args["updates"].as_array().filter(|l| !l.is_empty()) else {
-            return Out::err("updates（[{id, t?, cmd?, text?}]）を指定してください");
-        };
-        if list.len() > ITEMS_MAX {
-            return Out::err(format!("一度に変えられるのは {ITEMS_MAX} 件までです"));
-        }
-        let mut items = vec![];
-        {
-            let st = self.0.st.lock().unwrap();
-            for (i, u) in list.iter().enumerate() {
-                let cur = match st.find(u["id"].as_str().unwrap_or("")) {
-                    Ok(c) => c,
-                    Err(e) => return Out::err(format!("{} 件目: {e}", i + 1)),
-                };
-                let (mut before, mut after, mut next) =
-                    (Fields::default(), Fields::default(), cur.clone());
-                if !u["t"].is_null() {
-                    let Some(t) = time_arg(&u["t"]) else {
-                        return Out::err(format!("{} 件目: t を読めません", i + 1));
-                    };
-                    if t != cur.t {
-                        (before.t, after.t, next.t) = (Some(cur.t), Some(t), t);
-                    }
-                }
-                if let Some(cmd) = u["cmd"].as_str().map(norm_cmd) {
-                    if cmd != cur.cmd {
-                        (before.cmd, after.cmd, next.cmd) =
-                            (Some(cur.cmd.clone()), Some(cmd.clone()), cmd);
-                    }
-                }
-                if let Some(text) = u["text"].as_str().map(norm_text) {
-                    if text.trim().is_empty() {
-                        return Out::err(format!(
-                            "{} 件目: text が空です（消すなら delete_comments）",
-                            i + 1
-                        ));
-                    }
-                    if text != cur.text {
-                        (before.text, after.text, next.text) =
-                            (Some(cur.text.clone()), Some(text.clone()), text);
-                    }
-                }
-                if after != Fields::default() {
-                    items.push((
-                        next,
-                        Op::Update {
-                            id: cur.id.clone(),
-                            before,
-                            after,
-                        },
-                    ));
-                }
-            }
-        }
-        if items.is_empty() {
-            return Out::ok("変わるところがありませんでした");
-        }
-        let ids: Vec<Value> = items
-            .iter()
-            .map(|(c, _)| json!({ "id": c.id, "t": c.t }))
-            .collect();
-        let (done, conflicts, stopped) = self.act("コメントを変更中", items, true).await;
-        report("変更", done, ids.len(), &ids[..done], conflicts, stopped)
-    }
-
-    async fn tool_delete(&self, args: &Value) -> Out {
-        let Some(list) = args["ids"].as_array().filter(|l| !l.is_empty()) else {
-            return Out::err("ids（[id, …]）を指定してください");
-        };
-        if list.len() > ITEMS_MAX {
-            return Out::err(format!("一度に消せるのは {ITEMS_MAX} 件までです"));
-        }
-        let mut items: Vec<(Comment, Op)> = vec![];
-        {
-            let st = self.0.st.lock().unwrap();
-            for id in list {
-                match st.find(id.as_str().unwrap_or("")) {
-                    Ok(c) if items.iter().any(|(x, _)| x.id == c.id) => {}
-                    Ok(c) => {
-                        let op = Op::Delete {
-                            id: c.id.clone(),
-                            before: Fields::of(&c),
-                        };
-                        items.push((c, op));
-                    }
-                    Err(e) => return Out::err(e),
-                }
-            }
-        }
-        let ids: Vec<Value> = items
-            .iter()
-            .map(|(c, _)| json!({ "id": c.id, "t": c.t }))
-            .collect();
-        // 消す前に、消すものを選んで見せる
-        let (done, conflicts, stopped) = self.act("コメントを削除中", items, false).await;
-        report("削除", done, ids.len(), &ids[..done], conflicts, stopped)
-    }
-
-    async fn tool_look(&self, args: &Value) -> Out {
-        let t = match &args["t"] {
-            Value::Null => None,
-            v => match time_arg(v) {
-                Some(t) => Some(t),
-                None => return Out::err("t（秒か \"1:23.45\"）を読めません"),
-            },
-        };
-        let mut sel = vec![];
-        {
-            let st = self.0.st.lock().unwrap();
-            for id in args["select"].as_array().into_iter().flatten() {
-                match st.find(id.as_str().unwrap_or("")) {
-                    Ok(c) => sel.push(c),
-                    Err(e) => return Out::err(e),
-                }
-            }
-        }
-        // 時刻が無ければ、選んだコメントの先頭へ
-        let t = t.or(sel.first().map(|c| c.t));
-        let note = args["note"].as_str().map(|s| clip_chars(s.trim(), 60));
-        let has_sel = !args["select"].is_null();
-        self.show(|st| {
-            if let Some(t) = t {
-                st.t = t;
-                let g = sel.first().map_or(1, |c| lane_group(&c.cmd));
-                st.cur = Some(json!({ "a": "tl", "t": t, "y": { "g": g, "l": 0.5 } }));
-            }
-            if has_sel {
-                st.sel = sel.iter().map(|c| c.id.clone()).take(200).collect();
-            }
-            if let Some(n) = note {
-                st.note = n;
-            }
-        });
-        let mut said = String::new();
-        if args["call"].as_bool() == Some(true) {
-            let st = self.0.st.lock().unwrap();
-            self.0
-                .send(json!({ "type": "call", "state": { "t": st.t, "sel": st.sel } }).to_string());
-            said = "。ほかの参加者に「ここ見て」を送りました".into();
-        }
-        self.pause(350).await;
-        let st = self.0.st.lock().unwrap();
-        Out::ok(format!(
-            "再生位置 {}・選択 {} 件{said}",
-            fmt_time(st.t),
-            st.sel.len()
-        ))
-    }
-
-    async fn tool_wait(&self, args: &Value) -> Out {
-        let limit = args["timeout"].as_f64().unwrap_or(30.0).clamp(0.0, 50.0);
-        let got = self
-            .wait_for(Duration::from_secs_f64(limit), |st| {
-                (!st.events.is_empty()).then(|| st.events.drain(..).collect::<Vec<_>>())
-            })
-            .await;
-        match got {
-            Some(ev) => Out::ok(
-                ev.iter()
-                    .map(Value::to_string)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            ),
-            None => Out::ok("（何も起きませんでした）"),
-        }
-    }
-
-    async fn tool_frames(&self, args: &Value) -> Out {
-        let Some(video) = &self.0.opts.video else {
-            return Out::err("動画が指定されていません（komenagare mcp を --video 動画ファイル 付きで起動してください）");
-        };
-        let Some(from) = time_arg(&args["from"]).or(time_arg(&args["t"])) else {
-            return Out::err("from（秒か \"1:23.45\"）を指定してください");
-        };
-        let to = time_arg(&args["to"]).unwrap_or(from).max(from);
-        let count = match args["count"].as_u64() {
-            Some(n) => n.clamp(1, FRAMES_MAX),
-            None if to > from => 6,
-            None => 1,
-        };
-        let width = args["width"].as_u64().unwrap_or(640).clamp(64, 1920);
-        self.show(|st| {
-            st.t = from;
-            st.note = "動画を見ています".into();
-        });
-        let mut out = Out::ok(String::new());
-        let mut times = vec![];
-        for i in 0..count {
-            // 範囲なら等間隔に（両端を含む）
-            let t = if count == 1 {
-                from
-            } else {
-                from + (to - from) * i as f64 / (count - 1) as f64
-            };
-            match video.frame(t, width).await {
-                Ok(data) => {
-                    out.media.push(Media::Jpeg(data));
-                    times.push(fmt_time(t));
-                    self.show(|st| st.t = t);
-                }
-                Err(e) if out.media.is_empty() => return Out::err(format!("{e:#}")),
-                Err(_) => break,
-            }
-        }
-        self.show(|st| st.note.clear());
-        out.text = format!("{} 枚のコマ（順に {}）", times.len(), times.join("、"));
-        out
-    }
-
-    async fn tool_clip(&self, args: &Value) -> Out {
-        let Some(video) = &self.0.opts.video else {
-            return Out::err("動画が指定されていません（komenagare mcp を --video 動画ファイル 付きで起動してください）");
-        };
-        let (Some(from), Some(to)) = (time_arg(&args["from"]), time_arg(&args["to"])) else {
-            return Out::err("from と to（秒か \"1:23.45\"）を指定してください");
-        };
-        if to <= from || to - from > CLIP_MAX {
-            return Out::err(format!(
-                "範囲は from < to で、{CLIP_MAX} 秒までにしてください"
-            ));
-        }
-        let height = args["height"].as_u64().unwrap_or(360).clamp(120, 1080);
-        let audio = args["audio"].as_bool() != Some(false);
-        let embed = args["embed"].as_bool() == Some(true);
-        self.show(|st| {
-            st.t = from;
-            st.note = "動画を見ています".into();
-        });
-        let r = video.clip(from, to, height, audio).await;
-        self.show(|st| st.note.clear());
-        let path = match r {
-            Ok(p) => p,
-            Err(e) => return Out::err(format!("{e:#}")),
-        };
-        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let mut out = Out::ok(format!(
-            "{}〜{} を切り出しました: {}（{} kB、高さ {height}px まで、音声{}）",
-            fmt_time(from),
-            fmt_time(to),
-            path.display(),
-            size.div_ceil(1000),
-            if audio { "あり" } else { "なし" }
-        ));
-        if embed && size > EMBED_MAX {
-            out.text += "。大きいので結果には埋め込みませんでした（範囲を短くするか height を下げてください）";
-        }
-        out.media.push(Media::Video {
-            path,
-            embed: embed && size <= EMBED_MAX,
-        });
-        out
+        r.unwrap_or_else(Reply::err)
     }
 }
 
-fn report(
-    what: &str,
-    done: usize,
-    total: usize,
-    ids: &[Value],
+/// commit の結果
+struct Committed {
+    /// 実際に入った op
+    applied: Vec<Op>,
+    /// 衝突して入らなかったものの説明
     conflicts: Vec<String>,
+}
+
+/// act の結果
+#[derive(Default)]
+struct Acted {
+    /// 送った op の数（衝突したものも含む）
+    done: usize,
+    conflicts: Vec<String>,
+    /// 途中で止まった理由
     stopped: Option<String>,
-) -> Out {
-    let mut lines = vec![format!(
-        "{what}: {} 件",
-        done.saturating_sub(conflicts.len())
-    )];
-    lines.extend(ids.iter().map(Value::to_string));
-    if !conflicts.is_empty() {
-        lines.push(format!("衝突: {} 件", conflicts.len()));
-        lines.extend(conflicts);
-    }
-    if let Some(e) = &stopped {
-        lines.push(format!(
-            "途中で止まりました（{done}/{total} 件まで送りました）: {e}"
-        ));
-    }
-    Out {
-        text: lines.join("\n"),
-        error: stopped.is_some(),
-        media: vec![],
-    }
 }
 
-/* ---------- MCP（標準入出力の JSON-RPC） ---------- */
-
-const INSTRUCTIONS: &str = "コメナガレ（動画に流れるコメントを付ける共同編集ツール）に、参加者の1人としてつながっています。\
-あなたのカーソル・再生位置・選択は、ほかの参加者の画面に名前付きで出ます。\
-まず status で様子（だれが何を選んでいるか）を見て、list_comments で今のコメントを読んでください。\
-時刻は秒（小数可）か \"1:23.45\" の形です。コマンド（cmd）はニコニコ動画と同じで、位置 ue/naka/shita、大きさ big/medium/small、色 red・#RRGGBB など、表示時間 @秒 を空白で区切って並べます（省略すると白・流れる）。\
-動画の中身は get_frames（画像）か get_clip（動画ファイル）で見られます（--video を付けて起動したとき）。\
-管理者は、あなたを一時停止できます。その間は書き込めません（読むことはできます）。止められたら、無理に続けずに待ってください。";
-
-fn tools() -> Value {
-    let time =
-        json!({ "type": ["number", "string"], "description": "時刻（秒。または \"1:23.45\"）" });
-    json!([
-        { "name": "status", "description": "つながっているプロジェクト、自分の名前、一時停止中か、ほかの参加者の様子（再生位置・選んでいるコメント）を返す。「いま選んでいるコメント」を知りたいときに使う",
-          "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "list_comments", "description": "コメントを時刻の順に返す（1行1件の JSON: id, t, time, cmd, text）",
-          "inputSchema": { "type": "object", "properties": {
-            "from": time, "to": time,
-            "query": { "type": "string", "description": "本文かコマンドに含まれる文字で絞る" },
-            "limit": { "type": "integer", "description": "返す件数の上限（既定 300）" } } } },
-        { "name": "add_comments", "description": "コメントを足す。足したコメントの id を返す。カーソルを動かしながら順に足すので、件数が多いと数秒かかる",
-          "inputSchema": { "type": "object", "required": ["comments"], "properties": {
-            "comments": { "type": "array", "items": { "type": "object", "required": ["t", "text"], "properties": {
-              "t": time, "text": { "type": "string" },
-              "cmd": { "type": "string", "description": "例: \"ue red big\"。省略すると白・流れる" } } } } } } },
-        { "name": "update_comments", "description": "コメントの時刻・コマンド・本文を変える（変える項目だけ指定する）。ほかの人が先に同じ項目を変えていたら衝突として返り、その項目は変わらない",
-          "inputSchema": { "type": "object", "required": ["updates"], "properties": {
-            "updates": { "type": "array", "items": { "type": "object", "required": ["id"], "properties": {
-              "id": { "type": "string" }, "t": time, "cmd": { "type": "string" }, "text": { "type": "string" } } } } } } },
-        { "name": "delete_comments", "description": "コメントを消す",
-          "inputSchema": { "type": "object", "required": ["ids"], "properties": {
-            "ids": { "type": "array", "items": { "type": "string" } } } } },
-        { "name": "look", "description": "自分の再生位置と選択を動かして、ほかの参加者に見せる（「追いかける」にしている人の画面はそこへ移る）。call を付けると「ここ見て」を全員に知らせる",
-          "inputSchema": { "type": "object", "properties": {
-            "t": time,
-            "select": { "type": "array", "items": { "type": "string" }, "description": "選ぶコメントの id（空の配列で選択を外す）" },
-            "call": { "type": "boolean", "description": "「ここ見て」を送る（多用しない）" },
-            "note": { "type": "string", "description": "参加者の一覧に出す、いましていることの短い説明" } } } },
-        { "name": "wait_for_events", "description": "ほかの参加者の変更（change）・「ここ見て」（call）・一時停止と再開（paused / resumed）を待って返す。前に呼んだあとに起きたものが溜まっていれば、すぐ返す",
-          "inputSchema": { "type": "object", "properties": {
-            "timeout": { "type": "number", "description": "待つ秒数（既定 30、最大 50）" } } } },
-        { "name": "get_frames", "description": "動画のコマを画像で返す。from だけならその時刻の1枚、to も付けるとその範囲を等間隔に count 枚（既定 6、最大 16）",
-          "inputSchema": { "type": "object", "required": ["from"], "properties": {
-            "from": time, "to": time,
-            "count": { "type": "integer" },
-            "width": { "type": "integer", "description": "画像の幅（既定 640）" } } } },
-        { "name": "get_clip", "description": "動画の範囲を切り出して、小さな mp4 ファイルにして場所（パス）を返す。動画を読める AI 向け。embed を付けると結果に動画そのものも入れる（大きいので短い範囲で）",
-          "inputSchema": { "type": "object", "required": ["from", "to"], "properties": {
-            "from": time, "to": time,
-            "height": { "type": "integer", "description": "高さの上限（既定 360）" },
-            "audio": { "type": "boolean", "description": "音声を入れる（既定 true）" },
-            "embed": { "type": "boolean", "description": "結果に動画を埋め込む（既定 false）" } } } },
-    ])
+/// commit が待っている変更
+struct Waiting<'a> {
+    agent: &'a Agent,
+    id: &'a str,
 }
 
-fn mcp_content(out: Out) -> Value {
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let mut content = vec![];
-    if !out.text.is_empty() {
-        content.push(json!({ "type": "text", "text": out.text }));
-    }
-    for m in out.media {
-        match m {
-            Media::Jpeg(data) => content.push(
-                json!({ "type": "image", "mimeType": "image/jpeg", "data": b64.encode(data) }),
-            ),
-            Media::Video { path, embed: true } => {
-                if let Ok(data) = std::fs::read(&path) {
-                    content.push(json!({ "type": "resource", "resource": {
-                        "uri": format!("file://{}", path.display()), "mimeType": "video/mp4", "blob": b64.encode(data) } }));
-                }
-            }
-            Media::Video { .. } => {}
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut st = self.agent.0.st.lock().unwrap();
+        // 返事がまだなら、待っていないことだけを覚えておく（遅れて来た返事を手元に当てるため）
+        let done = st.pending.get(self.id).is_none_or(|p| p.ack.is_some()) || st.held.is_some();
+        if done {
+            st.pending.remove(self.id);
+        } else if let Some(p) = st.pending.get_mut(self.id) {
+            p.abandoned = true;
         }
     }
-    json!({ "content": content, "isError": out.error })
 }
 
-/// 標準入出力で MCP のサーバーとして動く（標準出力には JSON-RPC だけを書く）
-pub async fn serve(agent: Agent) -> Result<()> {
-    let stdout = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
-    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-    while let Some(line) = lines.next_line().await? {
-        let Ok(req) = serde_json::from_str::<Value>(&line) else {
-            continue;
+/// act が動いている間（途中で取り消されても、入った変更を「元に戻す」に積む）
+struct Acting<'a> {
+    agent: &'a Agent,
+    undo: Option<&'a str>,
+    ops: Vec<Op>,
+}
+
+impl Drop for Acting<'_> {
+    fn drop(&mut self) {
+        if let Some(label) = self.undo {
+            let ops = std::mem::take(&mut self.ops);
+            self.agent.0.st.lock().unwrap().push_undo(label, ops);
+        }
+    }
+}
+
+/// n 件ずつに分ける（本文が長ければ、送る大きさが CHUNK_BYTES を超えないように）
+fn chunks(items: &[(Comment, Op)], n: usize) -> Vec<&[(Comment, Op)]> {
+    let size = |op: &Op| {
+        let f = |f: &Fields| {
+            200 + f.text.as_ref().map_or(0, String::len) + f.cmd.as_ref().map_or(0, String::len)
         };
-        let id = req["id"].clone();
-        let (agent, stdout) = (agent.clone(), stdout.clone());
-        // 待つ道具（wait_for_events）の間もほかの呼び出しに答えられるよう、1通ずつ別に動かす
-        tokio::spawn(async move {
-            let result: Result<Value, (i64, String)> = match req["method"].as_str().unwrap_or("") {
-                "initialize" => Ok(json!({
-                    "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "komenagare", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": INSTRUCTIONS,
-                })),
-                "ping" => Ok(json!({})),
-                "tools/list" => Ok(json!({ "tools": tools() })),
-                "tools/call" => {
-                    let name = req["params"]["name"].as_str().unwrap_or("").to_string();
-                    let args = req["params"]["arguments"].clone();
-                    Ok(mcp_content(agent.call(&name, &args).await))
-                }
-                m => Err((-32601, format!("method not found: {m}"))),
-            };
-            // id の無いもの（通知）には答えない
-            if id.is_null() {
-                return;
-            }
-            let msg = match result {
-                Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
-                Err((code, message)) => {
-                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
-                }
-            };
-            let mut out = stdout.lock().await;
-            let _ = out.write_all(format!("{msg}\n").as_bytes()).await;
-            let _ = out.flush().await;
-        });
-    }
-    Ok(())
-}
-
-/* ---------- 手動（--manual / --script） ---------- */
-
-const MANUAL_HELP: &str = "\
-AI と同じ道具を、1行ずつ手で呼びます。時刻は秒か 1:23.45。
-  status                              様子（参加者・選択・一時停止）
-  list [from] [to]                    コメントの一覧
-  add <時刻> [コマンド…] | <本文>     コメントを足す（例: add 1:23 ue red | わこつ）
-  edit <id> <時刻|-> [コマンド…] [| <本文>]  コメントを変える（- は時刻そのまま。コマンド・本文は書いたものだけ変える）
-  del <id>…                           コメントを消す（id は先頭か末尾の数文字でもよい）
-  look <時刻> [id…]                   再生位置と選択を動かす
-  call <時刻> [id…]                   「ここ見て」を送る
-  wait [秒]                           ほかの人の変更・「ここ見て」・一時停止を待つ
-  frames <from> [to] [枚数]           動画のコマを画像で取り出す（--video）
-  clip <from> <to>                    動画の範囲を切り出す（--video）
-  sleep <秒>                          待つ（台本用）
-  <道具の名前> <JSON>                 道具をそのまま呼ぶ（例: add_comments {\"comments\":[{\"t\":1,\"text\":\"a\"}]}）
-  quit";
-
-/// 手動の1行を、道具の名前と引数にする（AI が呼ぶのと同じ形）
-pub fn parse_manual(line: &str) -> Result<(String, Value), String> {
-    let line = line.trim();
-    let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-    let rest = rest.trim();
-    let words: Vec<&str> = rest.split_whitespace().collect();
-    let need = |i: usize, what: &str| {
-        words
-            .get(i)
-            .copied()
-            .ok_or(format!("{what}を指定してください（help で使い方）"))
-    };
-    // 「コマンド… | 本文」
-    let cmd_text = |s: &str| -> (String, Option<String>) {
-        match s.split_once('|') {
-            Some((c, t)) => (norm_cmd(c), Some(t.trim().replace("\\n", "\n"))),
-            None => (norm_cmd(s), None),
+        match op {
+            Op::Add { after, .. } => f(after),
+            Op::Update { before, after, .. } => f(before) + f(after),
+            Op::Delete { before, .. } => f(before),
         }
     };
-    Ok(match word {
-        // 引数が JSON なら、道具をそのまま呼ぶ（look のように、短い書き方と同じ名前の道具がある）
-        name if rest.starts_with('{') => {
-            let args = serde_json::from_str::<Value>(rest)
-                .map_err(|e| format!("引数の JSON を読めません: {e}"))?;
-            (name.to_string(), args)
+    let mut out = vec![];
+    let (mut start, mut bytes) = (0, 0);
+    for (i, (_, op)) in items.iter().enumerate() {
+        let b = size(op);
+        if i > start && (i - start >= n || bytes + b > CHUNK_BYTES) {
+            out.push(&items[start..i]);
+            (start, bytes) = (i, 0);
         }
-        "status" => ("status".into(), json!({})),
-        "list" => {
-            let mut a = json!({});
-            if let Some(f) = words.first() {
-                a["from"] = json!(f);
-            }
-            if let Some(t) = words.get(1) {
-                a["to"] = json!(t);
-            }
-            ("list_comments".into(), a)
-        }
-        "add" => {
-            let t = need(0, "時刻")?;
-            let (cmd, text) = cmd_text(rest[t.len()..].trim());
-            let text = text
-                .filter(|t| !t.is_empty())
-                .ok_or("本文を「| 本文」の形で指定してください")?;
-            (
-                "add_comments".into(),
-                json!({ "comments": [{ "t": t, "cmd": cmd, "text": text }] }),
-            )
-        }
-        "edit" => {
-            let (id, t) = (need(0, "id")?, need(1, "時刻（そのままなら -）")?);
-            let tail = rest[id.len()..].trim()[t.len()..].trim();
-            let (cmd, text) = cmd_text(tail);
-            let mut u = json!({ "id": id });
-            if t != "-" {
-                u["t"] = json!(t);
-            }
-            if !cmd.is_empty() {
-                u["cmd"] = json!(cmd);
-            }
-            if let Some(text) = text {
-                u["text"] = json!(text);
-            }
-            ("update_comments".into(), json!({ "updates": [u] }))
-        }
-        "del" => {
-            need(0, "id")?;
-            ("delete_comments".into(), json!({ "ids": words }))
-        }
-        "look" | "call" => {
-            let t = need(0, "時刻")?;
-            let mut a = json!({ "t": t });
-            if words.len() > 1 {
-                a["select"] = json!(words[1..]);
-            }
-            if word == "call" {
-                a["call"] = json!(true);
-            }
-            ("look".into(), a)
-        }
-        "wait" => {
-            let mut a = json!({});
-            if let Some(s) = words.first().and_then(|s| s.parse::<f64>().ok()) {
-                a["timeout"] = json!(s);
-            }
-            ("wait_for_events".into(), a)
-        }
-        "frames" => {
-            let mut a = json!({ "from": need(0, "時刻")? });
-            if let Some(to) = words.get(1) {
-                a["to"] = json!(to);
-                if let Some(n) = words.get(2).and_then(|n| n.parse::<u64>().ok()) {
-                    a["count"] = json!(n);
-                }
-            }
-            ("get_frames".into(), a)
-        }
-        "clip" => (
-            "get_clip".into(),
-            json!({ "from": need(0, "from")?, "to": need(1, "to")? }),
-        ),
-        // 道具をそのまま呼ぶ
-        name => {
-            let args = if rest.is_empty() {
-                json!({})
-            } else {
-                serde_json::from_str::<Value>(rest)
-                    .map_err(|e| format!("引数の JSON を読めません: {e}"))?
-            };
-            (name.to_string(), args)
-        }
-    })
+        bytes += b;
+    }
+    if start < items.len() {
+        out.push(&items[start..]);
+    }
+    out
 }
 
-/// 標準入力（--manual）か台本（--script）から1行ずつ読んで道具を呼ぶ。台本は、失敗した行があればエラーで終わる
-pub async fn manual(agent: Agent, script: Option<&Path>, media_dir: Option<&Path>) -> Result<()> {
-    let mut lines: Box<dyn tokio::io::AsyncBufRead + Unpin + Send> = match script {
-        Some(p) => Box::new(tokio::io::BufReader::new(
-            tokio::fs::File::open(p)
-                .await
-                .with_context(|| format!("台本を開けません: {}", p.display()))?,
-        )),
-        None => Box::new(tokio::io::BufReader::new(tokio::io::stdin())),
-    };
-    let dir = media_dir.unwrap_or_else(|| default_media_dir());
-    // つながるのを待つ
-    if let Err(e) = agent.ready(Duration::from_secs(20)).await {
-        let held = agent.0.st.lock().unwrap().held.is_some();
-        if !held {
-            bail!("{e}");
-        }
-    }
-    {
-        let st = agent.0.st.lock().unwrap();
-        eprintln!(
-            "「{}」として {} につながりました（コメント {} 件）。help で使い方",
-            st.my_name,
-            agent.0.project_name,
-            st.store.len()
-        );
-    }
-    let (mut failed, mut frame_no) = (0, 0);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if lines.read_line(&mut line).await? == 0 {
-            break;
-        }
-        let l = line.trim();
-        if l.is_empty() || l.starts_with('#') {
-            continue;
-        }
-        if script.is_some() {
-            println!("> {l}");
-        }
-        match l.split_whitespace().next().unwrap_or("") {
-            "quit" | "exit" => break,
-            "help" | "?" => {
-                println!("{MANUAL_HELP}");
-                continue;
-            }
-            "sleep" => {
-                let s = l
-                    .split_whitespace()
-                    .nth(1)
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(1.0);
-                tokio::time::sleep(Duration::from_secs_f64(s.clamp(0.0, 3600.0))).await;
-                continue;
-            }
-            _ => {}
-        }
-        let out = match parse_manual(l) {
-            Ok((name, args)) => agent.call(&name, &args).await,
-            Err(e) => Out::err(e),
-        };
-        if out.error {
-            failed += 1;
-            println!("エラー: {}", out.text);
-        } else {
-            println!("{}", out.text);
-        }
-        for m in out.media {
-            if let Media::Jpeg(data) = m {
-                frame_no += 1;
-                let p = dir.join(format!("frame-{frame_no:03}.jpg"));
-                match make_media_dir(dir).and_then(|_| std::fs::write(&p, data)) {
-                    Ok(()) => println!("  {}", p.display()),
-                    Err(e) => println!("  画像を保存できませんでした: {e}"),
-                }
-            }
-        }
-    }
-    // 送った presence などが届くのを少し待つ
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    if script.is_some() && failed > 0 {
-        return Err(anyhow!("{failed} 行が失敗しました"));
-    }
-    Ok(())
-}
+#[cfg(test)]
+mod host_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ホストにつながっていない参加者（送ったものは捨てる。中身は空で届いたことにする）
+    pub(super) fn offline_agent() -> Agent {
+        let (out, _) = mpsc::unbounded_channel();
+        Agent(Arc::new(Shared {
+            st: Mutex::new(State {
+                synced: true,
+                ..Default::default()
+            }),
+            out,
+            notify: Notify::new(),
+            name: "AI".into(),
+            instant: true,
+            media: Media::new(media::Options::default(), None),
+            jobs: Jobs::default(),
+            any_path: false,
+            target: Target::parse("http://localhost:1").unwrap(),
+            session: None,
+            hello: json!({ "type": "hello" }),
+            project: Mutex::new(("p".into(), "p".into())),
+            asking: tokio::sync::Mutex::new(()),
+        }))
+    }
 
     #[test]
     fn target_from_url() {
@@ -1844,14 +1641,14 @@ mod tests {
         assert_eq!(t.authority, "127.0.0.1:8764");
         assert_eq!(t.token.as_deref(), Some("abc+1"));
         assert_eq!(t.project.as_deref(), Some("0195-x"));
-        assert_eq!(t.ws(), "ws://127.0.0.1:8764/ws?p=0195-x&k=abc%2B1");
+        assert_eq!(t.ws("0195-x"), "ws://127.0.0.1:8764/ws?p=0195-x&k=abc%2B1");
         assert_eq!(
             t.http("/api/projects"),
             "http://127.0.0.1:8764/api/projects?k=abc%2B1"
         );
         let t = Target::parse("https://example.trycloudflare.com").unwrap();
         assert!(t.tls && t.token.is_none());
-        assert_eq!(t.ws(), "wss://example.trycloudflare.com/ws?");
+        assert_eq!(t.ws("a"), "wss://example.trycloudflare.com/ws?p=a");
         assert!(Target::parse("example.com").is_err());
         assert!(Target::parse("ftp://example.com").is_err());
         assert!(Target::parse("http://user@example.com").is_err());
@@ -1866,67 +1663,18 @@ mod tests {
         assert_eq!(time_arg(&json!(null)), None);
         assert_eq!(norm_cmd("  ue   red "), "ue red");
         assert_eq!(norm_text("a\r\nb\rc"), "a\nb\nc");
-        assert_eq!(
-            (
-                lane_group("ue red"),
-                lane_group("big"),
-                lane_group("red shita")
-            ),
-            (0, 1, 2)
-        );
+        let lane = crate::render::lane_group;
+        assert_eq!((lane("ue red"), lane("big"), lane("red shita")), (0, 1, 2));
+        // 同じ種類のものは、先に書いた方が有効（画面と同じ）
+        assert_eq!(lane("shita ue"), 2);
         assert_eq!(fmt_time(83.456), "1:23.46");
-    }
-
-    #[test]
-    fn manual_lines() {
-        let p = |l| parse_manual(l).unwrap();
-        assert_eq!(
-            p("add 1:23 ue red | わこつ | です"),
-            (
-                "add_comments".into(),
-                json!({ "comments": [{ "t": "1:23", "cmd": "ue red", "text": "わこつ | です" }] })
-            )
-        );
-        assert_eq!(p("add 5 | a\\nb").1["comments"][0]["text"], json!("a\nb"));
-        assert!(parse_manual("add 5 ue").is_err() && parse_manual("add").is_err());
-        assert_eq!(
-            p("edit 0195 - shita | 直した").1,
-            json!({ "updates": [{ "id": "0195", "cmd": "shita", "text": "直した" }] })
-        );
-        assert_eq!(
-            p("edit 0195 12.5").1,
-            json!({ "updates": [{ "id": "0195", "t": "12.5" }] })
-        );
-        assert_eq!(p("del a1b2 c3d4").1, json!({ "ids": ["a1b2", "c3d4"] }));
-        assert_eq!(
-            p("call 10 a1b2").1,
-            json!({ "t": "10", "select": ["a1b2"], "call": true })
-        );
-        assert_eq!(
-            p("frames 10 20 4").1,
-            json!({ "from": "10", "to": "20", "count": 4 })
-        );
-        assert_eq!(p("look {\"t\":3}"), ("look".into(), json!({ "t": 3 })));
-        assert!(parse_manual("look {oops").is_err());
     }
 
     /// ほかの人の変更・自分の変更の返事・一時停止が、手元の状態に正しく当たる
     #[test]
     fn messages_update_state() {
-        let (out, _rx) = mpsc::unbounded_channel();
-        let sh = Shared {
-            st: Mutex::new(State::default()),
-            out,
-            notify: Notify::new(),
-            opts: Opts {
-                name: "AI".into(),
-                instant: true,
-                video: None,
-            },
-            target: Target::parse("http://localhost:1").unwrap(),
-            hello: json!({}),
-            project_name: "p".into(),
-        };
+        let sh = offline_agent().0;
+        sh.st.lock().unwrap().synced = false;
         sh.on_message(&json!({ "type": "snapshot", "you": 7, "name": "AI", "comments": [{ "id": "a", "t": 1.0, "cmd": "", "text": "x" }] }).to_string());
         assert!(sh.st.lock().unwrap().connected);
         // ほかの人の変更
@@ -1968,6 +1716,7 @@ mod tests {
                 text: "T".into(),
                 change,
                 ack: None,
+                abandoned: false,
             },
         );
         // 一時停止: 断られた変更は、再開されたら送り直す

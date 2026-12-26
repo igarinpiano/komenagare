@@ -19,6 +19,11 @@ Mediabunny (lib/mediabunny-*.min.js)
   (see lib/mediabunny-LICENSE.txt).
   Source code: https://github.com/Vanilagy/mediabunny
 
+numeric-text-animation (lib/numeric-text-animation-*.min.js)
+  Copyright 2026 Igarin
+  Licensed under the Apache License, Version 2.0 (see LICENSE).
+  Source code: https://github.com/igarinpiano/numeric-text-animation
+
 The release builds of the komenagare command include Rust crates under
 their own licenses (MIT, Apache-2.0 and others). Their license texts are
 in THIRD-PARTY-LICENSES.html in each release archive.

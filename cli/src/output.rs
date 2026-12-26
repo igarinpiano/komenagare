@@ -97,7 +97,7 @@ fn utc_now() -> String {
     format_utc(secs)
 }
 
-fn format_utc(secs: u64) -> String {
+pub fn format_utc(secs: u64) -> String {
     let (days, rem) = ((secs / 86400) as i64, secs % 86400);
     // 1970-01-01 からの日数を年月日に（Howard Hinnant の days_from_civil の逆）
     let z = days + 719_468;

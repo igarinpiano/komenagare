@@ -5704,12 +5704,19 @@ function cleanPresence(s){
       ? { t0: v.t0, span: v.span, y: cleanLane(v.y) } : null,
     cur: !c || typeof c !== 'object' ? null
       : c.a === 'st' ? (finiteOr(c.x) != null && finiteOr(c.y) != null ? { a: 'st', x: clamp(c.x, 0, 1), y: clamp(c.y, 0, 1) } : null)
-      : c.a === 'tl' && finiteOr(c.t) != null ? { a: 'tl', t: c.t, y: cleanLane(c.y) } : null,
+      : c.a === 'tl' && finiteOr(c.t) != null ? { a: 'tl', t: c.t, y: cleanLane(c.y), id: typeof c.id === 'string' && c.id.length <= 64 ? c.id : null } : null,
     // 動画の長さだけを取り出す（古い版が送ってくるファイル名は使わない）
     video: vd && typeof vd === 'object' && finiteOr(vd.d, 0) > 0 ? { d: vd.d } : null,
     // いましていることの短い説明（自動の参加者が付ける。komenagare mcp）
     note: typeof s.note === 'string' ? clip(s.note.trim(), 60) : '',
+    act: cleanAct(s.act), say: typeof s.say === 'string' ? clip(s.say.trim(), 60) : '',
   };
+}
+// 自動の参加者がいましていることの種類（AGENT_ACTS にあるものだけ）と進み具合
+function cleanAct(a){
+  if (!a || typeof a !== 'object' || !Object.hasOwn(AGENT_ACTS, a.k)) return null;
+  const int = (v, max) => Number.isInteger(v) && v >= 0 && v <= max ? v : null;
+  return { k: a.k, n: int(a.n, 1e7), of: int(a.of, 1e7), pct: int(a.pct, 100) };
 }
 // 「ここ見て」（{ t: 秒, sel: [コメントの id] }。形が違えば null）
 function cleanCall(s){
@@ -5887,7 +5894,7 @@ function peerEase(now){
     }
     const cur = pr.state.cur;
     // タイムラインのカーソルは、時刻と（自分の段の高さでの）縦位置で持つ
-    const to = !cur ? null : cur.a === 'st' ? { a: 'st', x: cur.x, y: cur.y } : { a: 'tl', x: cur.t, y: tlLaneToY(cur.y) };
+    const to = !cur ? null : cur.a === 'st' ? { a: 'st', x: cur.x, y: cur.y } : { a: 'tl', x: cur.t, y: peerCursorY(cur, sm) };
     const c = sm.cur;
     if (!to || !c || c.a !== to.a || k === 1) sm.cur = to;
     else {
@@ -5907,6 +5914,14 @@ function tlYToLane(cy){
   return { g: 0, l: 0 };
 }
 function tlLaneToY(p){ const G = p && TL.groups[p.g]; return G ? G.y + p.l * laneH() : 0; }
+// ほかの人のタイムラインのカーソルの縦位置。コメントを指していれば（id。自動の参加者が付ける）、この画面でのそのコメントの段。
+// 消えたばかりのコメントなら最後の段のまま。段が分からなければ（動画を見ているときなど）、見えている一番上
+function peerCursorY(cur, sm){
+  const p = cur.id && TL.laneOf.get(cur.id), G = p && TL.groups[p.g];
+  if (G){ const y = G.y + (p.lane + 0.5) * laneH(); if (sm){ sm.id = cur.id; sm.y = y; } return y; }
+  if (cur.id && sm && sm.id === cur.id) return sm.y;
+  return cur.y ? tlLaneToY(cur.y) : TL.scrollY + laneH() * 0.5;
+}
 
 function presenceState(){
   return {
@@ -5952,10 +5967,11 @@ function presenceFrame(){
   let moving = false;
   for (const pr of collab.presence.values()) if (pr.state.playing) moving = true;
   if (peerEase(performance.now())) moving = true;
+  followReveal(performance.now());
   if (moving) TL.dirty = true;
   const changed = presence.dirty;
   if (changed || moving){ presence.dirty = false; seekMarks(); stageCursors(); }
-  if (changed) listMarkPeers();
+  if (changed){ listMarkPeers(); followNoteUI(); }
   if ($('#peersDlg').open && (changed || performance.now() - presence.dlgAt > 300)) peersUpdate();
 }
 // box の子要素を n 個にそろえて返す
@@ -6038,7 +6054,11 @@ function tlDrawPeerSel(g, t1){
 }
 // タイムライン：ほかの人の再生位置とマウスカーソル
 function tlDrawPeers(g){
-  if (!state.collab || !collab.presence.size) return;
+  const tags = [];
+  if (state.collab && collab.presence.size) tlDrawPeersIn(g, tags);
+  tlAgentTags(tags);
+}
+function tlDrawPeersIn(g, tags){
   const W = TL.W, H = TL.H;
   g.save(); g.beginPath(); g.rect(TL_HEAD, 0, W - TL_HEAD, H); g.clip();
   g.font = '600 10px system-ui,sans-serif'; g.textAlign = 'left'; g.textBaseline = 'middle';
@@ -6060,10 +6080,14 @@ function tlDrawPeers(g){
         }
       }
     }
-    const cur = pr.sm ? pr.sm.cur : pr.state.cur && { a: pr.state.cur.a, x: pr.state.cur.t, y: tlLaneToY(pr.state.cur.y) };
+    const cur = pr.sm ? pr.sm.cur : pr.state.cur && { a: pr.state.cur.a, x: pr.state.cur.t, y: peerCursorY(pr.state.cur) };
     if (cur && cur.a === 'tl' && settings.peerCursors !== false){
       const x = tx(cur.x), y = TL_RULER + cur.y - TL.scrollY;
-      if (x >= TL_HEAD && x <= W && y >= TL_RULER && y <= H) tlDrawCursor(g, x, y, p);
+      if (x >= TL_HEAD && x <= W && y >= TL_RULER && y <= H){
+        // 自動の参加者の札は、していることの文字を動かして出すので、canvas の上に重ねる
+        if (p.agent) tags.push({ id, p, s: pr.state, x, y });
+        tlDrawCursor(g, x, y, p, !p.agent);
+      }
     }
   }
   g.restore();
@@ -6079,12 +6103,90 @@ function tlDrawOverviewPeers(g, H){
     g.beginPath(); g.moveTo(x - 4, 0); g.lineTo(x + 4, 0); g.lineTo(x, 5); g.closePath(); g.fill();
   }
 }
-function tlDrawCursor(g, x, y, p){
+function tlDrawCursor(g, x, y, p, named = true){
   g.fillStyle = peerColor(p); g.strokeStyle = 'rgba(0,0,0,.6)'; g.lineWidth = 1;
   g.beginPath(); g.moveTo(x, y); g.lineTo(x, y + 14); g.lineTo(x + 4, y + 10); g.lineTo(x + 10, y + 10); g.closePath(); g.fill(); g.stroke();
+  if (!named) return;
   const label = peerLabel(p, 12), w = g.measureText(label).width + 8;
   g.fillStyle = peerColor(p, 0.9); rr(g, x + 8, y + 12, w, 14, 3); g.fill();
   g.fillStyle = '#111'; g.fillText(label, x + 12, y + 19.5);
+}
+
+/* ---------- 自動の参加者（AI）がいましていること ----------
+   ホストから届くのは種類と進み具合だけ（presence の act。cli/src/mcp/tools.rs の doing）。カーソルの横と「追いかけています」には
+   短い言葉（「コメント中… 3/20」。英語なら Commenting… 3/20）、参加者の一覧には説明を出す。
+   AI が自分で書いたこと（say）は、その隣に出す */
+const AGENT_ACTS = {
+  think: [() => T('考え中…'), () => T('考えています')],
+  glance: [() => T('様子を確認中…'), () => T('様子を見ています')],
+  look: [() => T('移動中…'), () => T('見るところを動かしています')],
+  call: [() => T('呼びかけ中…'), () => T('「ここ見て」を送っています')],
+  wait: [() => T('待機中…'), () => T('みんなの動きを待っています')],
+  open: [() => T('動画を準備中…'), () => T('動画を開いています')],
+  watch: [() => T('視聴中…'), () => T('動画を見ています')],
+  preview: [() => T('見た目を確認中…'), () => T('見た目を確かめています')],
+  listen: [() => T('試聴中…'), () => T('音を聞いています')],
+  analyze: [() => T('解析中…'), () => T('動画を調べています')],
+  transcribe: [() => T('文字起こし中…'), () => T('セリフを読んでいます')],
+  render: [() => T('動画を書き出し中…'), () => T('動画を書き出しています')],
+  read: [() => T('閲覧中…'), () => T('コメントを読んでいます')],
+  comment: [() => T('コメント中…'), () => T('コメントを追加しています')],
+  edit: [() => T('編集中…'), () => T('コメントを直しています')],
+  delete: [() => T('削除中…'), () => T('コメントを消しています')],
+  copy: [() => T('複製中…'), () => T('コメントを複製しています')],
+  plan: [() => T('検討中…'), () => T('まとめて直す前に試しています')],
+  check: [() => T('確認中…'), () => T('コメントを確かめています')],
+  import: [() => T('ファイルを読み込み中…'), () => T('コメントを読み込んでいます')],
+  export: [() => T('コメントを書き出し中…'), () => T('コメントを書き出しています')],
+  undo: [() => T('元に戻し中…'), () => T('元に戻しています')],
+  redo: [() => T('やり直し中…'), () => T('やり直しています')],
+  review: [() => T('履歴を確認中…'), () => T('変更履歴を見ています')],
+  revert: [() => T('取り消し中…'), () => T('変更を取り消しています')],
+  resolve: [() => T('衝突を解決中…'), () => T('衝突を片づけています')],
+  restore: [() => T('復元中…'), () => T('前の状態に戻しています')],
+  switch: [() => T('切り替え中…'), () => T('プロジェクトを切り替えています')],
+};
+const actCount = (a) => a.of ? ` ${a.n ?? 0}/${a.of}` : a.pct != null ? ` ${a.pct}%` : '';
+// カーソルの横に出す短い言葉（何もしていなければ空）
+const agentWord = (p, s) => !p || !p.agent ? '' : p.held ? T('一時停止中') : s.act ? AGENT_ACTS[s.act.k][0]() + actCount(s.act) : '';
+// AI が自分で書いたこと（act を送らない前の版の komenagare mcp なら、その説明）
+const agentSay = (p, s) => !p || !p.agent || p.held ? '' : s.say || (s.act ? '' : s.note) || '';
+// 変わった文字だけを動かして文字を出す（lib/numeric-text-animation）。動きを減らす設定なら、そのまま置き換える
+function rollText(el, text){
+  if (el.rollText === text) return;
+  el.rollText = text;
+  const still = !text || a11y('reduceMotion') || typeof NumericText !== 'function';
+  if (still){ el.roll = null; el.removeAttribute('style'); el.textContent = text; return; }
+  if (!el.roll){ el.textContent = ''; el.roll = new NumericText(el, { type: 'string', bounce: false, stagger: 16, duration: 320, minDuration: 160 }); }
+  el.roll.set(text, { direction: 'up' });
+}
+const agentStatusEl = () => { const el = mkEl('span', 'agent-st'); el.append(mkEl('span', 'st'), mkEl('span', 'say')); return el; };
+function agentStatusFill(el, p, s){
+  rollText(el.children[0], agentWord(p, s));
+  const say = agentSay(p, s);
+  if (el.children[1].textContent !== say) el.children[1].textContent = say;
+}
+// タイムラインの AI の札。人ごとに同じ要素を使い続ける（文字の動きを途切れさせないように）
+const agentTags = new Map();
+function tlAgentTags(items){
+  if (!items.length && !agentTags.size) return;
+  for (const [id, el] of agentTags) if (!items.some(it => it.id === id)){ el.remove(); agentTags.delete(id); }
+  for (const { id, p, s, x, y } of items){
+    let el = agentTags.get(id);
+    if (!el){
+      el = mkEl('div', 'agent-tag');
+      el.append(mkEl('b'), agentStatusEl());
+      agentTags.set(id, el); $('#tlPeers').append(el);
+    }
+    const name = clip(p.name, 12);
+    if (el.firstChild.textContent !== name) el.firstChild.textContent = name;
+    agentStatusFill(el.lastChild, p, s);
+    el.style.setProperty('--peer', peerColor(p));
+    // 右端で切れそうなら、カーソルの左に出す（幅は文字の数から見積もる。測ると描くたびに重くなる）
+    const wide = (t) => [...t].reduce((n, c) => n + (c < '\u0100' ? 6 : 10), 0);
+    const w = 24 + wide(name + agentWord(p, s)) + Math.min(220, wide(agentSay(p, s)));
+    el.style.transform = x + 8 + w > TL.W ? `translate(${(x - 3).toFixed(1)}px,${(y + 12).toFixed(1)}px) translateX(-100%)` : `translate(${(x + 8).toFixed(1)}px,${(y + 12).toFixed(1)}px)`;
+  }
 }
 
 /* ---------- 参加者の一覧と追いかける ---------- */
@@ -6094,7 +6196,11 @@ function presenceText(s, t = s.t, p = null){
   if (typeof t !== 'number') return held || '—';
   const parts = [(s.playing ? T('再生中 ') : p && p.agent ? '' : T('停止中 ')) + fmt(t)];
   if (held) parts.unshift(held);
-  else if (s.note) parts.push(s.note);
+  else {
+    if (p && p.agent && s.act) parts.push(AGENT_ACTS[s.act.k][1]() + actCount(s.act));
+    const say = agentSay(p, s);
+    if (say) parts.push(say);
+  }
   if (s.sel && s.sel.length) parts.push(T`${s.sel.length} 件選択中`);
   if (!s.video){ if (!(p && p.agent)) parts.push(T('動画を開いていません')); }
   else if (videoDiffers(s.video)) parts.push(T`⚠ 動画の長さが違います（${fmtPrecise(s.video.d)}）`);
@@ -6186,7 +6292,50 @@ function followUI(){
   if (p) $('#player').style.setProperty('--peer', peerColor(p));
   $('#followName').textContent = p ? p.name : collab.followName;
   $('#followWaiting').hidden = !waiting;
+  followNoteUI();
   if ($('#peersDlg').open) peersRender();
+}
+// 追いかけている自動の参加者が、いましていること
+function followNoteUI(){
+  const pr = collab.follow != null ? collab.presence.get(collab.follow) : null;
+  const p = pr ? peerOf(collab.follow) : null, el = $('#followNote');
+  if (!el.firstChild) el.append(agentStatusEl());
+  const on = !!p && !!(agentWord(p, pr.state) || agentSay(p, pr.state));
+  el.hidden = !on;
+  agentStatusFill(el.firstChild, p, pr ? pr.state : {});
+}
+// 相手がタイムラインの表示範囲を送ってこないとき（自動の参加者や、スマホで別のタブを見ている人）は、相手の見ているところが
+// 見えるように自分のタイムラインを動かす（毎フレーム。拡大率は自分のまま）。端に寄るまでは動かさず、動かすときは滑らかに
+const REVEAL_EASE_MS = 160;
+const reveal = { at: 0, x: false, y: false };
+function followReveal(now){
+  const pr = collab.follow != null ? collab.presence.get(collab.follow) : null;
+  const dt = Math.min(100, now - reveal.at);
+  reveal.at = now;
+  if (!pr || pr.state.view || !tlShown() || TL.drag){ reveal.x = reveal.y = false; return; }
+  const s = pr.state, cur = s.cur && s.cur.a === 'tl' ? s.cur : null, t = cur ? cur.t : peerTime(pr);
+  if (typeof t !== 'number') return;
+  const b = tlBounds(), span = b.W / TL.pps, H = TL.H - TL_RULER, lh = laneH();
+  const k = settings.peerSmooth === false || a11y('reduceMotion') ? 1 : 1 - Math.exp(-dt / REVEAL_EASE_MS);
+  // 再生中の横位置は、自分の再生位置への追従（追従）に任せる
+  if (s.playing && TL.follow) reveal.x = false;
+  else if (t < TL.t0 + span * 0.06 || t > TL.t0 + span * 0.85) reveal.x = true;
+  if (cur && cur.id && TL.laneOf.has(cur.id)){
+    const y = peerCursorY(cur);
+    if (y < TL.scrollY + lh * 0.4 || y > TL.scrollY + H - lh) reveal.y = true;
+  }
+  if (!reveal.x && !reveal.y) return;
+  if (reveal.x){
+    const to = clamp(t - span * 0.35, -1, Math.max(-1, b.D - span));
+    TL.t0 += (to - TL.t0) * k;
+    if (Math.abs(to - TL.t0) * TL.pps < 0.5){ TL.t0 = to; reveal.x = false; }
+  }
+  if (reveal.y){
+    const to = clamp(cur ? peerCursorY(cur) - H / 2 : TL.scrollY, 0, Math.max(0, TL.contentH - H));
+    TL.scrollY += (to - TL.scrollY) * k;
+    if (Math.abs(to - TL.scrollY) < 0.5){ TL.scrollY = to; reveal.y = false; }
+  }
+  tlClampView();
 }
 // 追いかけている人の再生位置・速さ・タイムラインの表示に合わせる（その人の様子が届くたび）
 function followApply(){
