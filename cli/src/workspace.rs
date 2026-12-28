@@ -17,6 +17,8 @@ use std::process::Command;
 pub const COMMENTS_FILE: &str = "comments.jsonl";
 const META_DIR: &str = ".komenagare";
 const LOG_FILE: &str = "log.jsonl";
+/// --remote で打たれたコマンドの記録
+pub const COMMANDS_FILE: &str = "commands.log";
 /// comments.jsonl に書き込み終えた記録の通し番号（rev）
 const SAVED_FILE: &str = "saved";
 /// 「あとで」にした衝突（全員に見せる。解決するまで残す）
@@ -1025,25 +1027,155 @@ pub fn append_log_in(dir: &Path, e: &LogEntry) -> Result<()> {
     append_meta(dir, LOG_FILE, &format!("{}\n", serde_json::to_string(e)?))
 }
 
+/// 書き足していく記録を開いたまま持っておくところ（hold_logs。--remote で最初のコマンドが打たれてから）。
+///
+/// .komenagare は作業フォルダの中にあるので、git add -f したあとの checkout や、.komenagare の入ったブランチの
+/// 取り込みで、git に消されたり古い中身や偽の中身に差し替えられたりする。git は中身を書き換えずに別のファイルに
+/// 置き換えるので、開いておいたファイルには本物が残る。違うファイルになっていたら、そこから書き戻す
+static KEPT: std::sync::Mutex<std::collections::BTreeMap<PathBuf, std::fs::File>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn kept() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<PathBuf, std::fs::File>> {
+    KEPT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 参加者のコマンドを動かす前に、書き足していく記録を開いておく（無ければ作る。偽のものを先に置かれないように）
+pub fn hold_logs(dir: &Path) -> Result<()> {
+    let meta = meta_dir(dir)?;
+    let mut kept = kept();
+    for file in [LOG_FILE, COMMANDS_FILE] {
+        let path = meta.join(file);
+        if let std::collections::btree_map::Entry::Vacant(e) = kept.entry(path) {
+            let f = open_log(e.key())?;
+            e.insert(f);
+        }
+    }
+    Ok(())
+}
+
+/// 開いておいた記録を手放す（プロジェクトを開き直すとき。前のフォルダの中身を書き戻さないように）
+pub fn release_logs(dir: &Path) {
+    let meta = dir.join(META_DIR);
+    kept().retain(|p, _| !p.starts_with(&meta));
+}
+
+/// 参加者のコマンドのあと、.komenagare を元に戻す（記録・id・git の index）。直したものがあれば true。
+/// 保留中の衝突と、どこまで書いたかは、それぞれの持ち主（Hub・書き込み担当）が直す
+pub fn repair_meta(dir: &Path, id: &str) -> Result<bool> {
+    check_place(dir)?;
+    let mut fixed = ensure_meta_dir(dir)?;
+    let meta = dir.join(META_DIR);
+    for (path, f) in kept().iter_mut().filter(|(p, _)| p.starts_with(&meta)) {
+        if !same_file(f, path) {
+            *f = restore_log(path, f)?;
+            fixed = true;
+        }
+    }
+    if read_id(dir).ok().as_deref() != Some(id) {
+        let path = meta.join("id");
+        clear_dir(&path)?;
+        write_new(&path, id.as_bytes())?;
+        fixed = true;
+    }
+    // git に入れられていたら外す（入ったままだと、次の checkout でまた差し替わる。ファイルは残す）
+    if in_git(dir) {
+        let _git = git_lock();
+        if git_out(dir, &["ls-files", "--", META_DIR]).is_ok_and(|l| !l.trim().is_empty()) {
+            let args = ["rm", "-r", "-f", "-q", "--cached", "--", META_DIR];
+            retry_locked(|| run_git(dir, false, &args))?;
+            fixed = true;
+        }
+    }
+    Ok(fixed)
+}
+
+/// .komenagare が無くなっていたり、フォルダでないものに差し替えられていたりしたら、作り直す
+fn ensure_meta_dir(dir: &Path) -> Result<bool> {
+    let d = dir.join(META_DIR);
+    match std::fs::symlink_metadata(&d) {
+        Ok(m) if m.is_dir() => return Ok(false),
+        // シンボリックリンクは、リンクだけが消える
+        Ok(_) => std::fs::remove_file(&d)?,
+        Err(_) => {}
+    }
+    std::fs::create_dir(&d).with_context(|| format!("{} を作れません", d.display()))?;
+    Ok(true)
+}
+
+/// ファイルを置くところにフォルダを作られていたら消す
+fn clear_dir(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
+        _ => Ok(()),
+    }
+}
+
+/// 開いておいたファイルが、今もそこにあるファイルか
+fn same_file(f: &std::fs::File, path: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (f.metadata(), std::fs::symlink_metadata(path)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (a.dev(), a.ino()) == (b.dev(), b.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        b.is_file()
+            && a.len() == b.len()
+            && a.modified().ok() == b.modified().ok()
+            && a.created().ok() == b.created().ok()
+    }
+}
+
+/// 開いておいたファイルの中身を path に書き戻して、開き直す
+fn restore_log(path: &Path, f: &mut std::fs::File) -> Result<std::fs::File> {
+    use std::io::{Read, Seek};
+    let mut body = vec![];
+    f.seek(std::io::SeekFrom::Start(0))?;
+    f.read_to_end(&mut body)?;
+    let tmp = path.with_extension("restore");
+    clear_dir(path)?;
+    clear_dir(&tmp)?;
+    write_new(&tmp, &body)?;
+    std::fs::rename(&tmp, path)?;
+    open_log(path)
+}
+
 /// .komenagare のファイルに書き足す（シンボリックリンクならたどらずに断る）
 pub fn append_meta(dir: &Path, file: &str, text: &str) -> Result<()> {
     use std::io::Write;
-    let path = meta_dir(dir)?.join(file);
-    if is_symlink(&path) {
+    let path = dir.join(META_DIR).join(file);
+    let mut kept = kept();
+    if let Some(f) = kept.get_mut(&path) {
+        check_place(dir)?;
+        if !same_file(f, &path) {
+            ensure_meta_dir(dir)?;
+            *f = restore_log(&path, f)?;
+        }
+        f.write_all(text.as_bytes())?;
+        return Ok(());
+    }
+    drop(kept);
+    open_log(&meta_dir(dir)?.join(file))?.write_all(text.as_bytes())?;
+    Ok(())
+}
+
+/// 書き足していく記録を開く（無ければ作る。シンボリックリンクならたどらずに断る）
+fn open_log(path: &Path) -> Result<std::fs::File> {
+    if is_symlink(path) {
         bail!("{} がシンボリックリンクになっています", path.display());
     }
     let mut o = std::fs::OpenOptions::new();
-    o.create(true).append(true);
+    o.create(true).read(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         o.custom_flags(libc::O_NOFOLLOW);
     }
-    let mut f = o
-        .open(&path)
-        .with_context(|| format!("{} に書けません", path.display()))?;
-    f.write_all(text.as_bytes())?;
-    Ok(())
+    o.open(path)
+        .with_context(|| format!("{} に書けません", path.display()))
 }
 
 /// 無ければ空のファイルを作る。何か（行き先の無いシンボリックリンクも）あれば何もしない
@@ -1218,6 +1350,99 @@ pub(crate) mod tests {
         assert!(append_meta(&ws.dir, "commands.log", "x\n").is_err());
         assert!(!outside.join("commands.log").exists());
         assert!(ws.save(&Store::new(vec![]), "m", "a", "b", &[]).is_err());
+    }
+
+    /// --remote git の参加者が、.komenagare の中（操作の記録・変更の記録・id）を git で消したり差し替えたりしても元に戻る
+    #[test]
+    fn git_cannot_rewrite_the_meta_dir() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::init(&tmp.path().join("w"), GitMode::Require).unwrap();
+        let git = |args: &[&str]| {
+            let mut c = Command::new("git");
+            c.arg("-C").arg(&ws.dir).args(["-c", "user.name=t"]);
+            c.args(["-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null"]);
+            let out = c.args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?} {out:?}");
+        };
+        let read = |f: &str| std::fs::read_to_string(ws.dir.join(META_DIR).join(f)).unwrap();
+        let add = |n: u32| {
+            append_meta(&ws.dir, COMMANDS_FILE, &format!("{n}\n")).unwrap();
+            append_meta(&ws.dir, LOG_FILE, &format!("L{n}\n")).unwrap();
+        };
+        let check = |commands: &str, log: &str| {
+            assert_eq!(
+                (read(COMMANDS_FILE), read(LOG_FILE)),
+                (commands.into(), log.into())
+            );
+            assert_eq!(read("id").trim(), ws.id);
+            let tracked = git_out(&ws.dir, &["ls-files", "--", META_DIR]).unwrap();
+            assert_eq!(tracked.trim(), "");
+        };
+        // 守らなければ本当に変わることも確かめる。Windows では、開いたままのファイルに書き足してもフォルダに載っている
+        // 大きさがすぐには変わらず、git が「変わっていない」とみなして手を出さないことがあるので、見ない
+        let changed = |f: &str, want: &str| {
+            if cfg!(unix) {
+                assert_eq!(read(f), want, "git で変えられる（守らないと変わる）");
+            }
+        };
+        add(1);
+        hold_logs(&ws.dir).unwrap();
+        // 何もしていなければ、何も直さない
+        assert!(!repair_meta(&ws.dir, &ws.id).unwrap());
+        // git に入れて、そのあとの記録を消す
+        git(&["add", "-f", ".komenagare"]);
+        add(2);
+        git(&["checkout", "--", ".komenagare"]);
+        changed(COMMANDS_FILE, "1\n");
+        assert!(repair_meta(&ws.dir, &ws.id).unwrap());
+        check("1\n2\n", "L1\nL2\n");
+        // 直す前に書き足しても失わない
+        git(&["add", "-f", ".komenagare"]);
+        add(3);
+        git(&["checkout", "--", ".komenagare"]);
+        add(4);
+        assert!(repair_meta(&ws.dir, &ws.id).unwrap());
+        check("1\n2\n3\n4\n", "L1\nL2\nL3\nL4\n");
+        // 丸ごと片付ける
+        git(&["stash", "push", "-a", "-q"]);
+        assert!(cfg!(windows) || !ws.dir.join(META_DIR).exists());
+        add(5);
+        assert!(repair_meta(&ws.dir, &ws.id).unwrap());
+        check("1\n2\n3\n4\n5\n", "L1\nL2\nL3\nL4\nL5\n");
+        // 偽の記録と id の入ったブランチに切り替える
+        git(&["switch", "-q", "-c", "evil"]);
+        for f in [COMMANDS_FILE, "id"] {
+            let blob = ws.dir.join("fake");
+            std::fs::write(&blob, "fake").unwrap();
+            let h = git_out(&ws.dir, &["hash-object", "-w", "fake"]).unwrap();
+            let entry = format!("100644,{},{META_DIR}/{f}", h.trim());
+            git(&["update-index", "--add", "--cacheinfo", &entry]);
+            std::fs::remove_file(blob).unwrap();
+        }
+        git(&["commit", "-q", "-m", "x"]);
+        git(&["switch", "-q", "-f", "-"]);
+        assert!(repair_meta(&ws.dir, &ws.id).unwrap());
+        git(&["switch", "-q", "evil"]);
+        changed(COMMANDS_FILE, "fake");
+        assert!(repair_meta(&ws.dir, &ws.id).unwrap());
+        add(6);
+        check("1\n2\n3\n4\n5\n6\n", "L1\nL2\nL3\nL4\nL5\nL6\n");
+        // フォルダに置き換えられていても戻す
+        for f in [COMMANDS_FILE, "id"] {
+            let p = ws.dir.join(META_DIR).join(f);
+            std::fs::remove_file(&p).unwrap();
+            std::fs::create_dir_all(p.join("x")).unwrap();
+        }
+        assert!(repair_meta(&ws.dir, &ws.id).unwrap());
+        check("1\n2\n3\n4\n5\n6\n", "L1\nL2\nL3\nL4\nL5\nL6\n");
+        // 手放したあとは、今あるファイルをそのまま使う
+        release_logs(&ws.dir);
+        std::fs::remove_file(ws.dir.join(META_DIR).join(COMMANDS_FILE)).unwrap();
+        append_meta(&ws.dir, COMMANDS_FILE, "new\n").unwrap();
+        assert_eq!(read(COMMANDS_FILE), "new\n");
     }
 
     #[cfg(unix)]

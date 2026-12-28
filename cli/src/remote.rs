@@ -171,8 +171,12 @@ fn git_deny_short(sub: &str) -> &'static [char] {
         "tag" | "merge" => &['F'],
         // -S <ファイル>（無視するコミットの一覧）
         "blame" => &['S'],
-        // reflog（show）と stash（show）は log / diff のオプションを受け取る
-        "reflog" | "stash" => &['O'],
+        // reflog（show）と stash（show）は log / diff のオプションを受け取る。
+        // stash -a は、無視しているファイル（.komenagare）まで片付けてしまう
+        "reflog" => &['O'],
+        "stash" => &['O', 'a'],
+        // 無視しているファイル（.komenagare）を git に入れてしまう
+        "add" => &['f'],
         _ => &[],
     }
 }
@@ -203,6 +207,18 @@ fn points_into_git_dir(arg: &str) -> bool {
         p == ".git" || p.starts_with("git~")
     })
 }
+
+/// ホストの作業用の記録（.komenagare）の中を指すパスか。書き込むサブコマンドで断る。
+/// ここをすり抜けても（ブランチの取り込みなど）、コマンドのあとでホストが元に戻す（workspace::repair_meta）
+fn points_into_meta(arg: &str) -> bool {
+    arg.split(['/', '\\', ':', ')']).any(|part| {
+        let p = part.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+        p == ".komenagare" || p.starts_with("komena~")
+    })
+}
+const GIT_WRITES: &[&str] = &[
+    "add", "rm", "checkout", "restore", "reset", "stash", "commit",
+];
 
 /// マージのやり方の指定を確かめる（GIT_STRATEGIES だけ。--strategy=x・--strategy x・途中までの名前、
 /// merge / pull は -s x・-sx・ほかの短いオプションとくっつけた形も）
@@ -269,9 +285,24 @@ pub fn check_git(args: &[String]) -> Result<(), String> {
     let check_paths = sub == "diff";
     // 「--」の後ろも同じように見る。「--」が前のオプションの値として読まれると（--trailer -- -F ファイル など）、
     // その後ろはファイル名ではなくオプションとして働くので、「--」があっても安心できない
-    for a in &args[1..] {
+    for (i, a) in args.iter().enumerate().skip(1) {
+        // commit -m の後ろはメッセージ（commit の -m は必ず値を取る）
+        let message = sub == "commit" && matches!(args[i - 1].as_str(), "-m" | "--message");
+        if GIT_WRITES.contains(&sub.as_str()) && !message && points_into_meta(a) {
+            return Err("ホストの作業用の記録（.komenagare）は、git で変えられません".into());
+        }
         if let Some(long) = a.strip_prefix("--") {
             let name = format!("--{}", long.split('=').next().unwrap_or(""));
+            let ignored = match sub.as_str() {
+                "add" => "--force",
+                "stash" => "--all",
+                _ => "",
+            };
+            if name.len() > 2 && ignored.starts_with(&name) {
+                return Err(format!(
+                    "git {sub} の {name} は使えません（無視しているファイルまで動かすため）"
+                ));
+            }
             // 1文字だけの省略（--e=… は push の --exec）も、ほかに同じ文字で始まるオプションが無ければ git は受け付ける
             if name.len() > 2 && GIT_DENY_LONG.iter().any(|d| d.starts_with(&name)) {
                 return Err(format!(
@@ -279,9 +310,9 @@ pub fn check_git(args: &[String]) -> Result<(), String> {
                 ));
             }
         } else if let Some(short) = a.strip_prefix('-') {
-            // -m のメッセージの中の文字は見ない（-mFix の F など。この3つの -m は必ず値を取る）
+            // -m のメッセージの中の文字は見ない（-mFix の F など。この4つの -m は必ず値を取る）
             let end = match sub.as_str() {
-                "commit" | "tag" | "merge" => short.find('m').unwrap_or(short.len()),
+                "commit" | "tag" | "merge" | "stash" => short.find('m').unwrap_or(short.len()),
                 _ => short.len(),
             };
             if let Some(c) = short[..end].chars().find(|c| deny_short.contains(c)) {
@@ -666,7 +697,8 @@ pub fn printable(s: &str) -> String {
 /// 打ったコマンドを .komenagare/commands.log に残す
 pub fn log(dir: &Path, name: &str, line: &str, code: Option<i32>, time: u64) {
     let rec = json!({ "time": time, "name": name, "line": line, "code": code }).to_string();
-    let r = crate::workspace::append_meta(dir, "commands.log", &format!("{rec}\n"));
+    let file = crate::workspace::COMMANDS_FILE;
+    let r = crate::workspace::append_meta(dir, file, &format!("{rec}\n"));
     if let Err(e) = r {
         eprintln!("コマンドの記録に失敗しました: {e}");
     }
@@ -1038,6 +1070,47 @@ mod tests {
             .map(|e| e.file_name())
             .collect();
         assert!(marks.is_empty(), "フックが動きました: {marks:?}");
+    }
+
+    #[test]
+    fn git_leaves_the_meta_dir_alone() {
+        let ok = |l: &str| check_git(&w(l)[1..]).is_ok();
+        for l in [
+            "git add -f .komenagare/commands.log",
+            "git add -f .",
+            "git add -Af",
+            "git add --force .",
+            "git add --fo .",
+            "git add .komenagare/id",
+            "git stash -a",
+            "git stash push -ua",
+            "git stash --all",
+            "git stash push --al",
+            "git checkout -- .komenagare/commands.log",
+            "git checkout HEAD :/.KOMENAGARE/id",
+            "git restore --source=HEAD ./.komenagare",
+            "git reset HEAD -- .komenagare",
+            "git rm -r --cached .komenagare",
+            "git commit -m x .komenagare/id",
+        ] {
+            assert!(!ok(l), "{l}");
+        }
+        for l in [
+            "git add .",
+            "git add -A",
+            "git add comments.jsonl",
+            "git stash",
+            "git stash -u",
+            "git stash push -m all",
+            "git stash push -mall",
+            "git push --force-with-lease",
+            "git push -f",
+            "git commit -a -m .komenagare/ を外す",
+            "git log --all",
+            "git branch -a",
+        ] {
+            assert!(ok(l), "{l}");
+        }
     }
 
     /// 作業フォルダに git のリポジトリの中身のようなファイルを置かれたら、git を動かさない

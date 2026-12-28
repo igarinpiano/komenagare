@@ -145,11 +145,12 @@ svg.i{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-widt
 .peer-cursor{position:absolute;left:0;top:0;color:var(--peer);pointer-events:none;will-change:transform}
 .peer-cursor svg{display:block}
 .peer-cursor span{position:absolute;left:10px;top:15px;background:var(--peer);color:#111;font-size:10px;font-weight:600;line-height:14px;padding:0 4px;border-radius:3px;white-space:nowrap;opacity:.9}
-.follow-bar{position:absolute;top:8px;left:50%;transform:translateX(-50%);z-index:3;display:flex;gap:8px;align-items:center;padding:3px 4px 3px 10px;border-radius:999px;background:rgba(0,0,0,.75);border:1px solid var(--peer);font-size:12px;color:#fff;white-space:nowrap;max-width:calc(100% - 16px)}
+.follow-bar{display:flex;gap:8px;align-items:center;justify-content:center;min-width:0;padding:3px 6px 3px 12px;background:#101216;border-bottom:1px solid var(--peer);font-size:12px;color:#fff;white-space:nowrap}
 .follow-bar[hidden]{display:none}
 .follow-bar .dot{width:8px;height:8px;border-radius:50%;background:var(--peer);flex:none}
-.follow-bar button{padding:2px 10px;font-size:12px}
-.follow-bar .follow-note{min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--peer)}
+.follow-bar button{padding:2px 10px;font-size:12px;flex:none}
+.follow-bar .follow-who{flex:none;max-width:62%;overflow:hidden;text-overflow:ellipsis}
+.follow-bar .follow-note{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--peer)}
 .follow-bar .follow-note[hidden]{display:none}
 /* AI がいましていること（短い言葉と、AI が自分で書いたこと）。タイムラインのカーソルの横の札と「追いかけています」 */
 .agent-st{display:flex;align-items:center;gap:6px;min-width:0}
@@ -158,7 +159,7 @@ svg.i{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-widt
 .agent-st .st:empty,.agent-st .say:empty{display:none}
 .tl-peers{position:absolute;inset:0;overflow:hidden;pointer-events:none}
 .agent-tag{position:absolute;left:0;top:0;display:flex;align-items:center;gap:5px;height:16px;padding:0 6px;border-radius:4px;background:var(--peer);color:#111;font:500 10px/16px system-ui,sans-serif;white-space:nowrap;will-change:transform}
-.agent-tag b{font-weight:700}
+.agent-tag b{font-weight:700;flex:none}
 .player.following{border-color:var(--peer);box-shadow:0 0 0 1px var(--peer)}
 .row.peer-sel{box-shadow:inset 4px 0 0 var(--peer);background:color-mix(in srgb, var(--peer) 14%, transparent)}
 .peer-row{display:flex;align-items:center;gap:10px;padding:8px 4px;border-top:1px solid var(--line)}
@@ -374,7 +375,7 @@ dialog.term-dlg[open]{display:flex;flex-direction:column;max-height:calc(var(--v
 
 /* ---------- fullscreen ---------- */
 .player:fullscreen{width:100vw;height:100vh;border:0;border-radius:0}
-.player:fullscreen .controls,.player:fullscreen .comment-bar,.player:fullscreen .presets{width:100%}
+.player:fullscreen .follow-bar,.player:fullscreen .controls,.player:fullscreen .comment-bar,.player:fullscreen .presets{width:100%}
 
 /* ---------- toasts / overlay / dialogs ---------- */
 .toasts{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);display:flex;flex-direction:column;gap:8px;z-index:50;align-items:center;pointer-events:none}
@@ -550,14 +551,15 @@ dialog.set-dlg[open]{display:flex;flex-direction:column;max-height:calc(var(--vv
   /* プレビューの下（再生の操作・コメント欄・プリセット）。プレビューの枠が低くなったら、
      プリセットをコメント欄の右に並べて1段減らし、動画を大きく残す */
   .player-col{container:pcol / size;overflow:hidden;display:block}
-  .player{display:grid;height:100%;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:minmax(0,1fr) auto auto auto;
-    grid-template-areas:"stage stage" "ctrl ctrl" "bar bar" "pre pre"}
+  .player{display:grid;height:100%;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto minmax(0,1fr) auto auto auto;
+    grid-template-areas:"follow follow" "stage stage" "ctrl ctrl" "bar bar" "pre pre"}
+  .follow-bar{grid-area:follow}
   .stage{grid-area:stage;min-height:80px}
   .controls{grid-area:ctrl}
   .comment-bar{grid-area:bar;min-width:0}
   .presets{grid-area:pre;min-width:0}
   @container pcol (max-height: 560px) and (min-width: 880px){
-    .player{grid-template-rows:minmax(0,1fr) auto auto;grid-template-areas:"stage stage" "ctrl ctrl" "bar pre"}
+    .player{grid-template-rows:auto minmax(0,1fr) auto auto;grid-template-areas:"follow follow" "stage stage" "ctrl ctrl" "bar pre"}
     .presets{border-left:1px solid var(--line);padding:7px 10px;max-width:min(40cqw,440px);align-self:stretch}
     .presets .hint{display:none}
   }

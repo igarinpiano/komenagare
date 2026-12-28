@@ -331,6 +331,56 @@ pub fn normalize(code: &str) -> String {
         .collect()
 }
 
+/// ログインの間違いの回数の上限。
+///
+/// 数字 6 桁のコードは当てずっぽうで当たりうるので、全体の回数も限る。ただ、全体だけで数えると、だれか1人が
+/// 間違え続けるだけで、正しいコードの人まで入れなくなる。つないできた場所ごとに先に止め、全体の上限は
+/// その数倍にして、ランダムなコード（当てられない長さ）の人には当てはめない
+#[derive(Default)]
+pub struct LoginLimit {
+    /// 間違い（時刻・場所・数字のコードか）。古い順
+    fails: std::collections::VecDeque<(std::time::Instant, String, bool)>,
+}
+
+/// この時間のうちに、1つの場所から / 全体で、これだけ間違えたら受け付けない
+const LOGIN_WINDOW: Duration = Duration::from_secs(10 * 60);
+const LOGIN_FAILS_FROM: usize = 30;
+const LOGIN_FAILS_ALL: usize = 90;
+/// 覚えておく間違いの数の上限
+const LOGIN_FAILS_KEEP: usize = 10_000;
+
+impl LoginLimit {
+    /// 試してよければ、先に間違いとして数えておく（同時にたくさん送られても、上限を超えて試せないように）。
+    /// 合っていたら forget で外す
+    pub fn attempt(&mut self, from: &str, code: &str, now: std::time::Instant) -> bool {
+        while self
+            .fails
+            .front()
+            .is_some_and(|f| now.duration_since(f.0) > LOGIN_WINDOW)
+        {
+            self.fails.pop_front();
+        }
+        let numeric = normalize(code).bytes().all(|b| b.is_ascii_digit());
+        let here = self.fails.iter().filter(|f| f.1 == from).count();
+        let all = self.fails.iter().filter(|f| f.2).count();
+        if here >= LOGIN_FAILS_FROM || (numeric && all >= LOGIN_FAILS_ALL) {
+            return false;
+        }
+        if self.fails.len() >= LOGIN_FAILS_KEEP {
+            self.fails.pop_front();
+        }
+        self.fails.push_back((now, from.to_string(), numeric));
+        true
+    }
+
+    /// 間違いではなかったので、数えた分を外す
+    pub fn forget(&mut self, from: &str) {
+        if let Some(i) = self.fails.iter().rposition(|f| f.1 == from) {
+            self.fails.remove(i);
+        }
+    }
+}
+
 /// 名前をそろえる。制御文字（改行やエスケープシーケンス）と、表示の向きを変える文字は除く
 /// （コミットのメッセージに行を足したり、ホストの端末や画面の表示をごまかしたりできないように）
 pub fn clean_name(name: &str) -> Option<String> {
@@ -446,6 +496,33 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let a = Auth::open(d.path()).unwrap();
         (d, a)
+    }
+
+    #[test]
+    fn one_place_cannot_lock_everyone_out() {
+        let t = std::time::Instant::now();
+        let mut l = LoginLimit::default();
+        // 1つの場所から間違え続けると、その場所だけが止まる
+        let n = (0..200).filter(|_| l.attempt("a", "123456", t)).count();
+        assert_eq!(n, LOGIN_FAILS_FROM);
+        assert!(!l.attempt("a", "abcdefghjk", t));
+        assert!(l.attempt("b", "123456", t));
+        // 合っていれば数えない
+        l.forget("b");
+        for _ in 0..200 {
+            assert!(l.attempt("b", "123456", t));
+            l.forget("b");
+        }
+        // たくさんの場所から数字を試されたら、数字だけを全体で止める（長いコードの人は入れる）
+        let n = (0..500)
+            .filter(|i| l.attempt(&format!("x{i}"), "00 00-00", t))
+            .count();
+        assert_eq!(n, LOGIN_FAILS_ALL - LOGIN_FAILS_FROM);
+        assert!(!l.attempt("c", "123456", t));
+        assert!(l.attempt("c", "abcde-fghjk", t));
+        // 時間がたてば、また試せる
+        let later = t + LOGIN_WINDOW + Duration::from_secs(1);
+        assert!(l.attempt("a", "123456", later) && l.attempt("c", "123456", later));
     }
 
     #[test]

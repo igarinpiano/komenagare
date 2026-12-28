@@ -128,6 +128,23 @@ pub struct Project {
     pub hub: Arc<Hub>,
 }
 
+impl Project {
+    /// 参加者のコマンドが .komenagare を変えていたら、元に戻す
+    async fn repair_meta(&self) {
+        let (dir, id) = (self.dir.clone(), self.id.clone());
+        let r = tokio::task::spawn_blocking(move || crate::workspace::repair_meta(&dir, &id)).await;
+        let conflicts = self.hub.repair_conflicts().await;
+        match r {
+            Ok(Ok(fixed)) if fixed || conflicts => eprintln!(
+                "警告: 参加者のコマンドで {} の作業用の記録（.komenagare）が変えられたため、元に戻しました",
+                self.name
+            ),
+            Ok(Err(e)) => eprintln!("{} の作業用の記録を戻せません: {e:#}", self.name),
+            _ => {}
+        }
+    }
+}
+
 pub struct Server {
     /// 共有しているプロジェクト（まとめフォルダなら、画面から足したり外したりできる）
     projects: std::sync::RwLock<Vec<Arc<Project>>>,
@@ -150,13 +167,10 @@ pub struct Server {
     pub shutdown: tokio::sync::watch::Sender<bool>,
     /// 取り消したセッション（つながっている接続を切る）
     revoked: broadcast::Sender<String>,
-    /// ログインに失敗した時刻（当てずっぽうを防ぐ）
-    login_fails: std::sync::Mutex<VecDeque<Instant>>,
+    /// ログインの間違いの回数（当てずっぽうを防ぐ）
+    login_limit: std::sync::Mutex<crate::auth::LoginLimit>,
 }
 
-/// この時間のうちに LOGIN_FAILS_MAX 回失敗したら、しばらくログインを受け付けない
-const LOGIN_FAIL_WINDOW: Duration = Duration::from_secs(10 * 60);
-const LOGIN_FAILS_MAX: usize = 30;
 /// 取り消されていないかを確かめる間隔（komenagare otp revoke で消されたときのため）
 const SESSION_CHECK: Duration = Duration::from_secs(15);
 
@@ -188,7 +202,7 @@ impl Server {
             pending: AtomicUsize::new(0),
             shutdown: tokio::sync::watch::channel(false).0,
             revoked: broadcast::channel(64).0,
-            login_fails: std::sync::Mutex::new(VecDeque::new()),
+            login_limit: Default::default(),
         })
     }
 
@@ -457,6 +471,8 @@ pub fn spawn_writer(
         let mut last = stamp(&ws);
         let mut jobs: Vec<Job> = vec![];
         let mut saved_rev: Option<u64> = None;
+        // .komenagare/saved に書いてある（はずの）番号
+        let mut noted = ws.saved_rev();
         let mut waiting = false;
         let mut unreadable = false;
         loop {
@@ -479,7 +495,14 @@ pub fn spawn_writer(
                         saved_rev = Some(j.log.rev);
                         jobs.push(j);
                     }
-                    WriterMsg::Check => {}
+                    // 参加者のコマンドのあと。saved も変えられていたら戻す
+                    WriterMsg::Check => {
+                        if let Some(n) = noted.filter(|n| ws.saved_rev() != Some(*n)) {
+                            if let Err(e) = ws.set_saved_rev(n) {
+                                eprintln!("書き込んだ位置を残せませんでした: {e:#}");
+                            }
+                        }
+                    }
                     WriterMsg::External(e) => {
                         if let Some(e) = e {
                             store.apply(&e.change, false);
@@ -522,6 +545,7 @@ pub fn spawn_writer(
                 if let Err(e) = ws.set_saved_rev(rev) {
                     eprintln!("書き込んだ位置を残せませんでした: {e:#}");
                 }
+                noted = Some(rev);
                 jobs.clear();
                 continue;
             }
@@ -543,6 +567,7 @@ pub fn spawn_writer(
                     if let Err(e) = ws.set_saved_rev(rev) {
                         eprintln!("書き込んだ位置を残せませんでした: {e:#}");
                     }
+                    noted = Some(rev);
                 }
                 // 書き込めなかった変更は記録（log.jsonl）に残っているので、次に起動したときに当て直す
                 Err(e) => eprintln!("保存に失敗しました: {e:#}"),
@@ -731,6 +756,20 @@ impl Hub {
     /// ホストの外で comments.jsonl が変わっていないか、書き込み担当に確かめさせる
     pub fn check_external(&self) {
         let _ = self.writer.send(WriterMsg::Check);
+    }
+
+    /// 保留中の衝突のファイルが、手元のものと違っていたら書き直す
+    async fn repair_conflicts(&self) -> bool {
+        let inner = self.inner.lock().await;
+        let now = std::fs::read(&self.conflicts_file).ok();
+        let same = match &now {
+            Some(b) => serde_json::from_slice::<Vec<Value>>(b).is_ok_and(|v| v == inner.conflicts),
+            None => inner.conflicts.is_empty(),
+        };
+        if !same {
+            save_conflicts(self, &inner);
+        }
+        !same
     }
 
     async fn peer_names(&self) -> Vec<String> {
@@ -1201,6 +1240,7 @@ pub struct Loaded {
 }
 
 pub fn load(ws: Workspace) -> anyhow::Result<Loaded> {
+    crate::workspace::release_logs(&ws.dir);
     let mut store = Store::new(ws.load_comments()?);
     let (seen, rev, history) = ws.load_log(HISTORY_KEEP)?;
     let recovered = ws.recover(&mut store, rev)?;
@@ -1268,34 +1308,49 @@ struct LoginBody {
     code: String,
 }
 
-async fn login_handler(State(server): State<Arc<Server>>, Json(body): Json<LoginBody>) -> Response {
+/// どこからつないできたか（ログインの間違いを場所ごとに数えるため）。トンネルやリバースプロキシはこのパソコンの
+/// 中からつないでくるので、そのときだけ転送のヘッダーを見る（X-Forwarded-For は、手前のものが足した最後の1つ。
+/// その前は送ってきた側が好きに書ける）。IPv6 は1人で大量に持てるので /64 でまとめる
+fn login_source(peer: &std::net::SocketAddr, headers: &HeaderMap) -> String {
+    let ip = |s: &str| s.trim().parse::<std::net::IpAddr>().ok();
+    let get = |name: &str| headers.get_all(name).iter().next_back()?.to_str().ok();
+    let forwarded = || {
+        get("x-forwarded-for")
+            .and_then(|v| ip(v.rsplit(',').next()?))
+            .or_else(|| ip(get("cf-connecting-ip")?))
+            .or_else(|| ip(get("x-real-ip")?))
+    };
+    let from = Some(peer.ip())
+        .filter(|p| !p.to_canonical().is_loopback())
+        .or_else(forwarded)
+        .unwrap_or(peer.ip());
+    match from.to_canonical() {
+        std::net::IpAddr::V6(v) => format!("{:x?}", &v.segments()[..4]),
+        v4 => v4.to_string(),
+    }
+}
+
+async fn login_handler(
+    State(server): State<Arc<Server>>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<LoginBody>,
+) -> Response {
     let Some(a) = server.auth() else {
         return api_error(
             StatusCode::NOT_FOUND,
             "ワンタイムパスワードを使っていません",
         );
     };
-    {
-        let mut fails = server.login_fails.lock().unwrap();
-        while fails
-            .front()
-            .is_some_and(|t| t.elapsed() > LOGIN_FAIL_WINDOW)
-        {
-            fails.pop_front();
-        }
-        if fails.len() >= LOGIN_FAILS_MAX {
-            return api_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "間違いが多いため、しばらくログインできません。10 分ほど待ってからやり直してください",
-            );
-        }
-        // 先に失敗として数えておく（同時にたくさん送られても、上限を超えて試せないように）。合っていたら外す
-        fails.push_back(Instant::now());
+    let from = login_source(&peer, &headers);
+    let limit = || server.login_limit.lock().unwrap();
+    if !limit().attempt(&from, &body.code, Instant::now()) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "間違いが多いため、しばらくログインできません。10 分ほど待ってからやり直してください",
+        );
     }
-    let unreserve = || {
-        let mut fails = server.login_fails.lock().unwrap();
-        fails.pop_back();
-    };
+    let unreserve = || limit().forget(&from);
     match a.login(&body.code) {
         Ok(Some((token, s))) => {
             unreserve();
@@ -1813,8 +1868,16 @@ async fn connection(
                     continue;
                 }
                 let (mode, l, d) = (r.mode, line.clone(), dir.clone());
+                // 1つのリポジトリに複数のプロジェクトがあると、ほかのプロジェクトの .komenagare にも手が届く
+                let all = server.projects();
+                let held = all.clone();
                 let built = tokio::task::spawn_blocking(move || {
                     crate::workspace::check_place(&d).map_err(|e| e.to_string())?;
+                    for p in &held {
+                        if let Err(e) = crate::workspace::hold_logs(&p.dir) {
+                            eprintln!("{} の記録を開けません: {e:#}", p.name);
+                        }
+                    }
                     remote::build(mode, &l, &d)
                 })
                 .await
@@ -1845,12 +1908,14 @@ async fn connection(
                 });
                 let (stop, stop_rx) = tokio::sync::oneshot::channel();
                 let (dir, who, rid) = (dir.clone(), name.clone(), id.clone());
-                let after = hub.clone();
                 let done = out_tx.clone();
                 let task = tokio::spawn(async move {
                     let end = remote::run(cmd, &rid, send, stop_rx).await;
-                    // git checkout・reset などで comments.jsonl が変わっていれば、すぐに合わせる
-                    after.check_external();
+                    for p in all {
+                        p.repair_meta().await;
+                        // git checkout・reset などで comments.jsonl が変わっていれば、すぐに合わせる
+                        p.hub.check_external();
+                    }
                     let code = end.code;
                     let _ = tokio::task::spawn_blocking(move || {
                         remote::log(&dir, &who, &line, code, now_ms())
@@ -2139,6 +2204,11 @@ fn conflicts_msg(inner: &Inner) -> String {
 
 /// 保留中の衝突を書き残して、全員に配る
 fn conflicts_changed(hub: &Hub, inner: &Inner) {
+    save_conflicts(hub, inner);
+    let _ = hub.tx.send((0, conflicts_msg(inner).into()));
+}
+
+fn save_conflicts(hub: &Hub, inner: &Inner) {
     let tmp = hub.conflicts_file.with_extension("json.tmp");
     // .komenagare がシンボリックリンクに置き換えられていたら書かない（作業フォルダの外に書かないように）
     let r = hub
@@ -2155,7 +2225,6 @@ fn conflicts_changed(hub: &Hub, inner: &Inner) {
     if let Err(e) = r {
         eprintln!("衝突の記録に失敗しました: {e}");
     }
-    let _ = hub.tx.send((0, conflicts_msg(inner).into()));
 }
 
 fn now_ms() -> u64 {
@@ -2168,6 +2237,39 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_source_is_per_place() {
+        let at = |peer: &str, h: &[(&'static str, &str)]| {
+            let mut m = HeaderMap::new();
+            for (k, v) in h {
+                m.append(*k, v.parse().unwrap());
+            }
+            login_source(&peer.parse().unwrap(), &m)
+        };
+        // 直接つないできたら、ヘッダーで偽れない
+        assert_eq!(
+            at("192.168.0.5:1", &[("x-forwarded-for", "1.2.3.4")]),
+            "192.168.0.5"
+        );
+        // トンネルの中から: 手前のものが足した最後の1つを見る
+        let xff = [("x-forwarded-for", "9.9.9.9, 1.2.3.4")];
+        assert_eq!(at("127.0.0.1:1", &xff), "1.2.3.4");
+        let two = [
+            ("x-forwarded-for", "9.9.9.9"),
+            ("x-forwarded-for", "1.2.3.4"),
+        ];
+        assert_eq!(at("[::1]:1", &two), "1.2.3.4");
+        assert_eq!(
+            at("127.0.0.1:1", &[("cf-connecting-ip", "5.6.7.8")]),
+            "5.6.7.8"
+        );
+        assert_eq!(at("127.0.0.1:1", &[("x-forwarded-for", "?")]), "127.0.0.1");
+        // IPv6 は /64 でまとめる
+        assert_eq!(at("[2001:db8::1]:1", &[]), at("[2001:db8::ffff:2]:1", &[]));
+        assert_ne!(at("[2001:db8::1]:1", &[]), at("[2001:db8:0:1::1]:1", &[]));
+        assert_eq!(at("[::ffff:10.0.0.1]:1", &[]), "10.0.0.1");
+    }
 
     #[test]
     fn serves_only_web_app_files() {

@@ -232,13 +232,17 @@ pub async fn manual(agent: Agent, script: Option<&Path>) -> Result<()> {
         );
     }
     let (mut failed, mut frame_no) = (0, 0);
-    let mut line = String::new();
+    let mut line = vec![];
     loop {
         line.clear();
-        if lines.read_line(&mut line).await? == 0 {
+        if lines.read_until(b'\n', &mut line).await? == 0 {
             break;
         }
-        let l = line.trim();
+        let Ok(l) = std::str::from_utf8(&line).map(str::trim) else {
+            eprintln!("UTF-8 ではない行を飛ばしました");
+            failed += 1;
+            continue;
+        };
         if l.is_empty() || l.starts_with('#') {
             continue;
         }

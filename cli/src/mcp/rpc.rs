@@ -197,9 +197,17 @@ async fn serve_lines(
     });
     // 答えている途中の要求（取り消しの知らせが来たら止める）
     let running: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>> = Arc::default();
-    let mut lines = tokio::io::BufReader::new(input).lines();
-    while let Some(line) = lines.next_line().await? {
-        let Ok(req) = serde_json::from_str::<Value>(&line) else {
+    let mut input = tokio::io::BufReader::new(input);
+    let mut line = vec![];
+    // 行はバイトのまま読む（文字として読むと、UTF-8 でない行が1つ来ただけで終わってしまう）
+    while input.read_until(b'\n', &mut line).await? > 0 {
+        let req = serde_json::from_slice::<Value>(&line);
+        let blank = line.iter().all(u8::is_ascii_whitespace);
+        line.clear();
+        let Ok(req) = req else {
+            if !blank {
+                eprintln!("JSON として読めない行を飛ばしました");
+            }
             continue;
         };
         if req["method"] == "notifications/cancelled" {
@@ -600,7 +608,12 @@ mod tests {
         ] {
             write.write_all(format!("{m}\n").as_bytes()).await.unwrap();
         }
-        write.write_all(b"not json\n").await.unwrap();
+        // 読めない行が来ても終わらない（続きの要求に答える）
+        for l in [&b"not json\n"[..], b"\xff\xfe\n", b"\"\xff\"\n", b"\n"] {
+            write.write_all(l).await.unwrap();
+        }
+        let last = json!({ "jsonrpc": "2.0", "id": 4, "method": "ping" });
+        write.write_all(last.to_string().as_bytes()).await.unwrap();
         write.shutdown().await.unwrap();
         served.await.unwrap().unwrap();
         let mut lines = tokio::io::BufReader::new(read).lines();
@@ -608,9 +621,11 @@ mod tests {
         while let Ok(Some(l)) = lines.next_line().await {
             got.push(serde_json::from_str::<Value>(&l).unwrap());
         }
-        let ids: Vec<&Value> = got.iter().map(|v| &v["id"]).collect();
-        assert_eq!(ids, [&json!(3), &json!("slow")]);
-        assert_eq!(got[1]["result"]["resultType"], "complete");
+        let mut ids: Vec<String> = got.iter().map(|v| v["id"].to_string()).collect();
+        let slow = got.iter().find(|v| v["id"] == "slow").unwrap();
+        assert_eq!(slow["result"]["resultType"], "complete");
+        ids.sort();
+        assert_eq!(ids, ["\"slow\"", "3", "4"]);
     }
 
     #[tokio::test]

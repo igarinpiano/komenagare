@@ -100,11 +100,15 @@ impl Peer {
     async fn until(&mut self, f: impl Fn(&Value) -> bool) -> Value {
         let wait = async {
             loop {
-                if let Some(Ok(Ws::Text(t))) = self.ws.next().await {
-                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
-                    if f(&v) {
-                        return v;
+                match self.ws.next().await {
+                    Some(Ok(Ws::Text(t))) => {
+                        let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                        if f(&v) {
+                            return v;
+                        }
                     }
+                    Some(Ok(Ws::Close(_))) | Some(Err(_)) | None => panic!("切れました"),
+                    _ => {}
                 }
             }
         };
@@ -842,6 +846,90 @@ async fn time_machine_and_pause() {
         .await;
     ok(&a, "add_comments", add(3, "三")).await;
     assert_eq!(all(&a).await.len(), 2);
+}
+
+/// --remote git の参加者は、操作の記録（commands.log）・変更の記録・id を、git で消したり差し替えたりできない
+#[tokio::test]
+async fn remote_git_cannot_rewrite_the_records() {
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let auth = crate::auth::Auth::open(tmp.path()).unwrap();
+    let ttl = Duration::from_secs(60);
+    let code = auth.issue("A", false, crate::auth::Kind::Random, ttl);
+    let session = auth.login(&code.unwrap().code).unwrap().unwrap().0;
+    let remote = crate::remote::Remote::new(crate::remote::Mode::Git, "A");
+    let host = Host::with(&["p", "q"], true, Access::Otp(auth), Some(remote)).await;
+    let dir = host.tmp.path().join("p");
+    let meta = dir.join(".komenagare");
+    let id = std::fs::read_to_string(meta.join("id")).unwrap();
+    // 偽の記録と id が入ったブランチ（fetch してきたつもり）。作業フォルダは変えずに作る
+    let git = |args: &[&str]| {
+        let mut c = std::process::Command::new("git");
+        c.arg("-C").arg(&dir).args(["-c", "user.name=t"]);
+        c.args(["-c", "user.email=t@t"]).args(args);
+        c.env("GIT_INDEX_FILE", tmp.path().join("index"));
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let fake = tmp.path().join("fake");
+    std::fs::write(&fake, "fake\n").unwrap();
+    let blob = git(&["hash-object", "-w", fake.to_str().unwrap()]);
+    git(&["read-tree", "HEAD"]);
+    for f in ["commands.log", "log.jsonl", "id", "conflicts.json", "saved"] {
+        let entry = format!("100644,{blob},.komenagare/{f}");
+        git(&["update-index", "--add", "--cacheinfo", &entry]);
+    }
+    let tree = git(&["write-tree"]);
+    let commit = git(&["commit-tree", &tree, "-p", "HEAD", "-m", "x"]);
+    git(&["branch", "evil", &commit]);
+
+    let url = format!("ws://{}/ws?p={}", host.addr, id.trim());
+    let mut p = Peer::join(&url, json!({ "session": session })).await;
+    p.until(|v| v["type"] == "snapshot").await;
+    let before = std::fs::read_to_string(meta.join("saved")).ok();
+    let mut n = 0;
+    for (line, allowed) in [
+        ("git status", true),
+        ("git add -f .komenagare/commands.log", false),
+        ("git stash -a", false),
+        ("git checkout -- .komenagare/commands.log", false),
+        ("git switch evil", true),
+        ("git switch -", true),
+        ("git merge evil", true),
+        ("git reset --hard HEAD~1", true),
+    ] {
+        n += 1;
+        p.send(json!({ "type": "run", "id": format!("{n}"), "line": line }))
+            .await;
+        let end = p.until(|v| v["type"] == "run_end").await;
+        assert_eq!(end["code"].is_null(), !allowed, "{line}: {end}");
+        // 打てたコマンドは、どれも記録に残っている
+        let log = std::fs::read_to_string(meta.join("commands.log")).unwrap();
+        assert!(!log.contains("fake"), "{line}: {log}");
+        let last = log.lines().last().unwrap_or("");
+        assert_eq!(last.contains(line), allowed, "{line}: {log}");
+        assert_eq!(
+            std::fs::read_to_string(meta.join("id")).unwrap(),
+            id,
+            "{line}"
+        );
+    }
+    let log = std::fs::read_to_string(meta.join("commands.log")).unwrap();
+    assert_eq!(log.lines().count(), 5, "{log}");
+    assert_eq!(std::fs::read_to_string(meta.join("log.jsonl")).unwrap(), "");
+    let conflicts = std::fs::read_to_string(meta.join("conflicts.json"));
+    assert!(conflicts.map_or(true, |t| t == "[]"));
+    // saved は書き込み担当が直す
+    for _ in 0..200 {
+        if std::fs::read_to_string(meta.join("saved")).ok() == before {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("saved が戻りません");
 }
 
 /// 返事が遅れた変更は、待つのをやめたあとに返事が来ても手元に当てる（ホストとずれないように）
