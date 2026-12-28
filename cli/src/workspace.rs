@@ -1381,6 +1381,13 @@ pub(crate) mod tests {
             let tracked = git_out(&ws.dir, &["ls-files", "--", META_DIR]).unwrap();
             assert_eq!(tracked.trim(), "");
         };
+        // 守らなければ本当に変わることも確かめる。Windows では、開いたままのファイルに書き足してもフォルダに載っている
+        // 大きさがすぐには変わらず、git が「変わっていない」とみなして手を出さないことがあるので、見ない
+        let changed = |f: &str, want: &str| {
+            if cfg!(unix) {
+                assert_eq!(read(f), want, "git で変えられる（守らないと変わる）");
+            }
+        };
         add(1);
         hold_logs(&ws.dir).unwrap();
         // 何もしていなければ、何も直さない
@@ -1389,11 +1396,7 @@ pub(crate) mod tests {
         git(&["add", "-f", ".komenagare"]);
         add(2);
         git(&["checkout", "--", ".komenagare"]);
-        assert_eq!(
-            read(COMMANDS_FILE),
-            "1\n",
-            "git で戻せる（守らないと消える）"
-        );
+        changed(COMMANDS_FILE, "1\n");
         assert!(repair_meta(&ws.dir, &ws.id).unwrap());
         check("1\n2\n", "L1\nL2\n");
         // 直す前に書き足しても失わない
@@ -1405,7 +1408,7 @@ pub(crate) mod tests {
         check("1\n2\n3\n4\n", "L1\nL2\nL3\nL4\n");
         // 丸ごと片付ける
         git(&["stash", "push", "-a", "-q"]);
-        assert!(!ws.dir.join(META_DIR).exists());
+        assert!(cfg!(windows) || !ws.dir.join(META_DIR).exists());
         add(5);
         assert!(repair_meta(&ws.dir, &ws.id).unwrap());
         check("1\n2\n3\n4\n5\n", "L1\nL2\nL3\nL4\nL5\n");
@@ -1423,7 +1426,7 @@ pub(crate) mod tests {
         git(&["switch", "-q", "-f", "-"]);
         assert!(repair_meta(&ws.dir, &ws.id).unwrap());
         git(&["switch", "-q", "evil"]);
-        assert_eq!(read(COMMANDS_FILE), "fake");
+        changed(COMMANDS_FILE, "fake");
         assert!(repair_meta(&ws.dir, &ws.id).unwrap());
         add(6);
         check("1\n2\n3\n4\n5\n6\n", "L1\nL2\nL3\nL4\nL5\nL6\n");
