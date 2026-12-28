@@ -6182,10 +6182,13 @@ function tlAgentTags(items){
     if (el.firstChild.textContent !== name) el.firstChild.textContent = name;
     agentStatusFill(el.lastChild, p, s);
     el.style.setProperty('--peer', peerColor(p));
-    // 右端で切れそうなら、カーソルの左に出す（幅は文字の数から見積もる。測ると描くたびに重くなる）
+    // 右に入りきらなければ、広いほうに出す（幅は文字の数から見積もる。測ると描くたびに重くなる）。
+    // 狭い画面でどちらにも入りきらなければ、名前としていることを残して、AI が書いたことの終わりを省く
     const wide = (t) => [...t].reduce((n, c) => n + (c < '\u0100' ? 6 : 10), 0);
     const w = 24 + wide(name + agentWord(p, s)) + Math.min(220, wide(agentSay(p, s)));
-    el.style.transform = x + 8 + w > TL.W ? `translate(${(x - 3).toFixed(1)}px,${(y + 12).toFixed(1)}px) translateX(-100%)` : `translate(${(x + 8).toFixed(1)}px,${(y + 12).toFixed(1)}px)`;
+    const right = TL.W - x - 8, left = x - 3, flip = w > right && left > right;
+    el.style.maxWidth = Math.max(60, flip ? left : right).toFixed(0) + 'px';
+    el.style.transform = flip ? `translate(${left.toFixed(1)}px,${(y + 12).toFixed(1)}px) translateX(-100%)` : `translate(${(x + 8).toFixed(1)}px,${(y + 12).toFixed(1)}px)`;
   }
 }
 
@@ -6372,8 +6375,7 @@ function followApply(){
     tlClampView();
   }
 }
-$('#followStop').onclick = (e) => { e.stopPropagation(); collabUnfollow(); };
-for (const ev of ['pointerdown', 'click', 'dblclick']) $('#followBar').addEventListener(ev, (e) => e.stopPropagation());
+$('#followStop').onclick = () => collabUnfollow();
 // 自分で操作したら追いかけるのをやめる
 for (const el of [TL.main, TL.ovBox, tlVbar, seekEl, stage, list, $('#btnPlay'), $('#rate'), $('#tlZoom'), $('#tlZoomIn'), $('#tlZoomOut'), $('#tlFit')]){
   el.addEventListener('pointerdown', () => collabUnfollow(), true);

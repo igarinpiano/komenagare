@@ -124,6 +124,8 @@
 <main class="layout" id="layout">
   <section class="player-col">
     <div class="player" id="player">
+      <!-- 追いかけている間の帯。映像とコメントに重ならないよう、プレビューの枠（stage）の外に置く -->
+      <div class="follow-bar" id="followBar" hidden><span class="dot"></span><span class="follow-who"><b id="followName"></b> を追いかけています<span id="followWaiting" hidden>（つなぎ直すのを待っています）</span></span><span class="follow-note" id="followNote" hidden></span><button id="followStop">やめる</button></div>
       <div class="stage" id="stage">
         <video id="video" playsinline preload="auto"></video>
         <!-- タイムラインにマウスを重ねている間、その位置の映像を出す（再生位置は動かさない。js/app.js の skim） -->
@@ -131,7 +133,6 @@
         <canvas id="commentCanvas"></canvas>
         <div class="skim-tag" id="skimTag" hidden></div>
         <div class="peer-cursors" id="peerCursors"></div>
-        <div class="follow-bar" id="followBar" hidden><span class="dot"></span><span><b id="followName"></b> を追いかけています<span id="followWaiting" hidden>（つなぎ直すのを待っています）</span></span><span class="follow-note" id="followNote" hidden></span><button id="followStop">やめる</button></div>
         <div class="empty" id="emptyState">
           <div class="empty-title">動画ファイルをここにドロップ</div>
           <div class="empty-sub">または上の「動画を開く」から選択してください。<br>
