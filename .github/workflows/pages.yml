@@ -90,7 +90,7 @@ jobs:
           cp signature/web.sums signature/web.sums.minisig _site/
           # 署名した中身と、公開するファイルが同じか
           (cd _site && sha256sum --check --strict --quiet web.sums)
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: _site
       - id: deployment
